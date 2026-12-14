@@ -1,12 +1,11 @@
-use crate::{C, ZERO};
-pub type Mat3 = [[C; 3]; 3];
+use crate::{C, ZERO, ONE, Mat4};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Epsilon {
     pub t: [[C; 3]; 3],
 }
 
-pub fn roration_matrix(psi: f64, theta: f64, phi: f64) -> [[f64; 3]; 3] {
+pub fn rotation_matrix(psi: f64, theta: f64, phi: f64) -> [[f64; 3]; 3] {
     let (sp, cp) = psi.sin_cos();
     let (st, ct) = theta.sin_cos();
     let (sf, cf) = phi.sin_cos();
@@ -17,44 +16,31 @@ pub fn roration_matrix(psi: f64, theta: f64, phi: f64) -> [[f64; 3]; 3] {
     ]
 }
 
-pub fn matmul3(&a: &Mat3, &b: &Mat3) -> Mat3 {
-    for i in 0..3 {
-        for j in 0..3 {
-            let mut sum = ZERO;
-            for k in 0..3 {
-                sum += a[i][k] * b[k][j];
-            }
-            out[i][j] = sum;
-        }
-    }
-    out
-}
-
-pub fn transpose(&a: &Mat3) -> Mat3 {
-    let mut result = [[ZERO; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            result[j][i] = a[i][j];
-        }
-    }
-    result
-}
-
 pub fn berreman(eps: &Epsilon, beta: f64, phi: f64) -> Mat4 {
     let e = &eps.t;
     let kx = C::new(beta * phi.cos(), 0.0);
     let ky = C::new(beta * phi.sin(), 0.0);
+    let ezz = e[2][2];
 
-    let ez: [C; 4] = todo!();
-    let hz: [C; 4] = todo!();
+    let ez: [C; 4] = [-e[2][0]/ezz, -kx/ezz, -e[2][1]/ezz, ky/ezz];
+    let hz: [C; 4] = [-ky, ZERO, kx, ZERO];
 
     let mut d = [[ZERO; 4]; 4];
     for j in 0..4 {
-        d[0][j] = todo!();
-        d[1][j] = todo!();
-        d[2][j] = todo!();
-        d[3][j] = todo!();
+        d[0][j] = kx*ez[j];
+        d[1][j] = e[0][2]*ez[j] + ky*hz[j];
+        d[2][j] = ky*ez[j];
+        d[3][j] = -e[1][2]*ez[j] + kx*hz[j];
     }
+    // the constant part
+    d[0][1] += ONE;      // row 0: + [0, 1, 0, 0]
+    d[1][0] += e[0][0];  // row 1: + [ε_xx, 0, ε_xy, 0]
+    d[1][2] += e[0][1];
+    d[2][3] -= ONE;      // row 2: + [0, 0, 0, -1]
+    d[3][0] -= e[1][0];  // row 3: - [ε_yx, 0, ε_yy, 0]
+    d[3][2] -= e[1][1];
+
+    d
 }
 
 impl Epsilon {
@@ -67,13 +53,17 @@ impl Epsilon {
     }
 
     pub fn from_principal(e: [C; 3], psi: f64, theta: f64, phi: f64) -> Self {
-        let mut eps = [[0; 3]; 3];
-        let rot = roration_matrix(psi, theta, phi);
-        let trans_rot = transpose(&rot);
+        let r = rotation_matrix(psi, theta, phi);
+        let mut t = [[ZERO; 3]; 3];
         for i in 0..3 {
-            eps[i][i] = e[i];
+            for j in 0..3 {
+                for k in 0..3 {
+                    // t_ij = Σ_k R_ik e_k R_jk
+                    t[i][j] += e[k] * (r[i][k] * r[j][k]);
+                }
+            }
         }
-        matmul3(&rot, &matmul3(&eps, trans_rot))
+        Self { t } 
     }
 }
 
@@ -110,4 +100,14 @@ fn rotating_isotropic_changes_nothing() {
             assert!((a.t[i][j] - b.t[i][j]).norm() < 1e-14);
         }
     }
+}
+
+#[test]
+fn uniaxial_along_x_normal_incidence() {
+    let (no2, ne2) = (C::new(1.5f64.powi(2), 0.0), C::new(1.7f64.powi(2), 0.0));
+    // principal values (e1, e2, e3) = (ne², no², no²): optic axis along x, no rotation
+    let eps = Epsilon::from_principal([ne2, no2, no2], 0.0, 0.0, 0.0);
+    let d = berreman(&eps, 0.0, 0.0);
+    assert!((d[1][0] - ne2).norm() < 1e-14);   // x-polarized: kz² = ne²
+    assert!((d[3][2] + no2).norm() < 1e-14);   // y-polarized: kz² = no²
 }

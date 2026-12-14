@@ -1,6 +1,9 @@
-use num_complex::Complex64 as C;
 pub mod material;
-use material::Epsilon;
+pub mod eig;
+pub mod modes;
+
+pub use material::{berreman, Epsilon};  
+use num_complex::Complex64 as C;
 
 /// A 4x4 complex matrix: an array of 4 rows, each an array of 4 numbers.
 pub type Mat4 = [[C; 4]; 4];
