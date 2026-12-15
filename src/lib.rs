@@ -1,6 +1,7 @@
 pub mod material;
 pub mod eig;
 pub mod modes;
+pub mod stack;
 
 pub use material::{berreman, Epsilon};  
 use num_complex::Complex64 as C;
