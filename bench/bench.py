@@ -15,5 +15,5 @@ R, T = dtmmx.stack_rt(1.0, layers, 1.5, wl, 0.3, 0.0)
 dt = time.perf_counter() - t0
 
 total = (abs(R)**2).sum(1) + (abs(T)**2).sum(1)
-print(f"{dt:.3f} s, {dt / len(layers) * 1e9:.0f} ns per layer-wavelength, "
+print(f"{dt:.3f} s, {dt / len(wl) / len(layers) * 1e9:.0f} ns per layer-wavelength, "
     f"max |R+T-1| = {abs(total - 1).max():.1e}")

@@ -98,13 +98,14 @@ pub fn reflect_transmit(
     scattering(&a)
 }
 
+/// Homogeneous layer for quicker computations.
 struct LayerModes {
     alpha: [C; 4],
     f: Mat4,
     fi: Mat4,
     thickness: f64,
 }
-
+/// version of the multiple wavelengths in reflect_transmit().
 pub fn reflect_transmit_many(
     n_in: f64,
     layers: &[Layer],
