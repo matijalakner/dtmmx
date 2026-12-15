@@ -52,8 +52,6 @@ pub fn scattering(a: &Mat4) -> Option<(Mat2, Mat2)> {
     };
     let (aff, afb, abf, abb) = (block(fwd, fwd), block(fwd, bwd), block(bwd, fwd), block(bwd, bwd));
     // R = -A_bb⁻¹ * A_bf
-    println!("abb = {:?}", abb);
-    println!("abf = {:?}", abf);
     let mut r = matmul2(&inv2(&abb)?, &abf);
     for row in r.iter_mut() {
         for x in row.iter_mut() {
