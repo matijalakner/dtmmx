@@ -1,4 +1,4 @@
-use dtmmx_core::stack::{reflect_transmit, Layer};
+use dtmmx_core::stack::{reflect_transmit_many, Layer};
 use dtmmx_core::Epsilon;
 use num_complex::Complex64 as C;
 use numpy::ndarray::Array3;
@@ -29,14 +29,16 @@ fn stack_rt<'py>(
         })
         .collect();
 
-    let wl = wavelengths.as_slice()?;           // borrow numpy's memory directly, no copy
+    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();           // borrow numpy's memory directly, no copy
     let n = wl.len();
+    let results = py.detach(|| reflect_transmit_many(n_in, &layers, n_out, &wl, beta, phi));
     let mut r = Array3::<C>::zeros((n, 2, 2));  // output arrays
     let mut t = Array3::<C>::zeros((n, 2, 2));
 
-    for (k, &w) in wl.iter().enumerate() {
-        let (rk, tk) = reflect_transmit(n_in, &layers, n_out, w, beta, phi)
-            .ok_or_else(|| PyValueError::new_err(format!("singular matrix at wavelength {}", w)))?;
+    for (k, res) in results.into_iter().enumerate() {
+        let (rk, tk) = res.ok_or_else(|| {
+            PyValueError::new_err(format!("singular matrix at wavelength {}", wl[k]))
+        })?;
         for i in 0..2 {
             for j in 0..2 {
                 r[[k, i, j]] = rk[i][j];
