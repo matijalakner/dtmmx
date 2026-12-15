@@ -1,7 +1,17 @@
+[workspace]
+members = ["crates/dtmmx-core"]
+
 [package]
-name = "dtmmx-core"
+name = "dtmmx"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "dtmmx"
+crate-type = ["cdylib"]
+
 [dependencies]
+dtmmx-core = { path = "crates/dtmmx-core" }
 num-complex = "0.4"
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["num-complex"] }
