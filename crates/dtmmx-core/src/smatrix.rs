@@ -159,6 +159,51 @@ pub fn reflect_transmit_s(
     )
 }
 
+pub fn stack_rt_many(
+    cover_in: &Epsilon,
+    layers: &[Layer],
+    cover_out: &Epsilon,
+    wavelengths: &[f64],
+    beta: f64,
+    phi: f64,
+) -> Vec<Option<(Mat2, Mat2)>> {
+    use rayon::prelude::*;
+    let fail = || vec![None; wavelengths.len()];
+
+    let mut alphas = Vec::with_capacity(layers.len());
+    let mut interfaces = Vec::with_capacity(layers.len());
+    let (_, f_in) = eigensystem(cover_in, beta, phi);
+    let (_, f_out) = eigensystem(cover_out, beta, phi);
+    let mut f_prev = f_in;
+
+    for layer in layers {
+        let (alpha, f) = eigensystem(&layer.eps, beta, phi);
+        alphas.push(alpha);
+        match SMatrix::interface(&f_prev, &f) {
+            Some(i) => interfaces.push(i), 
+            None => return fail(),
+        }
+        f_prev = f;
+    }
+    match SMatrix::interface(&f_prev, &f_out) {
+        Some(i) => interfaces.push(i), 
+        None => return fail(),
+    }
+
+    wavelengths
+        .par_iter()
+        .map(|&w| {
+            let k0 = 2.0 * std::f64::consts::PI / w;
+            let mut s = interfaces[0];
+            for (k, layer) in layers.iter().enumerate() {
+                s = s.star(&SMatrix::propagation(&alphas[k], k0*layer.thickness))?;
+                s = s.star(&interfaces[k + 1])?;
+            }
+            Some((s.s11, s.s21))
+        })
+        .collect()
+} 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +310,34 @@ mod metal_tests {
             let total = r[0][j].norm_sqr() + r[1][j].norm_sqr(); // p and s reflected together
             println!("R total = {:.4}", total);
             assert!(total < 1.0 && total > 0.9); // silver reflects most; the rest is absorbed
+        }
+    }
+}
+
+#[cfg(test)]
+mod many_tests {
+    use super::*;
+
+    #[test]
+    fn many_agrees_with_single() {
+        // LC layer + thin silver film, from glass into air, at three wavelengths
+        let (no2, ne2) = (C::new(2.25, 0.0), C::new(2.89, 0.0));
+        let layers = [
+            Layer { eps: Epsilon::from_principal([no2, no2, ne2], 0.0, 1.0, 0.5), thickness: 800.0 },
+            Layer { eps: Epsilon::isotropic_complex(C::new(0.055, 3.32)), thickness: 30.0 },
+        ];
+        let (cin, cout) = (Epsilon::isotropic(1.5), Epsilon::isotropic(1.0));
+        let wl = [450.0, 550.0, 650.0];
+        let many = stack_rt_many(&cin, &layers, &cout, &wl, 0.3, 0.2);
+        for (k, &w) in wl.iter().enumerate() {
+            let (r1, t1) = stack_rt(&cin, &layers, &cout, w, 0.3, 0.2).unwrap();
+            let (r2, t2) = many[k].unwrap();
+            for i in 0..2 {
+                for j in 0..2 {
+                    assert!((r1[i][j] - r2[i][j]).norm() < 1e-13);
+                    assert!((t1[i][j] - t2[i][j]).norm() < 1e-13);
+                }
+            }
         }
     }
 }

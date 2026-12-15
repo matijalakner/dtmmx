@@ -1,5 +1,6 @@
-use dtmmx_core::stack::{reflect_transmit_many, Layer};
+use dtmmx_core::stack::Layer;
 use dtmmx_core::Epsilon;
+use dtmmx_core::smatrix::stack_rt_many;
 use num_complex::Complex64 as C;
 use numpy::ndarray::Array3;
 use numpy::{IntoPyArray, PyArray3, PyReadonlyArray1};
@@ -13,9 +14,9 @@ use pyo3::prelude::*;
 #[pyfunction]
 fn stack_rt<'py>(
     py: Python<'py>,
-    n_in: f64,
+    n_in: C,
     layers: Vec<([C; 3], (f64, f64, f64), f64)>,
-    n_out: f64,
+    n_out: C,
     wavelengths: PyReadonlyArray1<'py, f64>,
     beta: f64,
     phi: f64,
@@ -31,7 +32,8 @@ fn stack_rt<'py>(
 
     let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();           // borrow numpy's memory directly, no copy
     let n = wl.len();
-    let results = py.detach(|| reflect_transmit_many(n_in, &layers, n_out, &wl, beta, phi));
+    let (cin, cout) = (Epsilon::isotropic_complex(n_in), Epsilon::isotropic_complex(n_out));
+    let results = py.detach(|| stack_rt_many(&cin, &layers, &cout, &wl, beta, phi));
     let mut r = Array3::<C>::zeros((n, 2, 2));  // output arrays
     let mut t = Array3::<C>::zeros((n, 2, 2));
 
