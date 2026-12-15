@@ -1,6 +1,7 @@
 pub mod eig;
 pub mod material;
 pub mod modes;
+pub mod smatrix;
 pub mod stack;
 
 pub use material::{berreman, Epsilon};

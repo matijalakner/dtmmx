@@ -44,10 +44,20 @@ pub fn berreman(eps: &Epsilon, beta: f64, phi: f64) -> Mat4 {
 }
 
 impl Epsilon {
+    /// Isotropic medium with only real index.
     pub fn isotropic(n: f64) -> Self {
         let mut eps = [[ZERO; 3]; 3];
         for i in 0..3 {
             eps[i][i] = C::new(n*n, 0.0);
+        }
+        Self { t: eps }
+    }
+
+    /// Isotropic medium with a complex refractive index n = n' + i n'' (absorbing, e. g. a metal).
+    pub fn isotropic_complex(n: C) -> Self {
+        let mut eps = [[ZERO; 3]; 3];
+        for i in 0..3 {
+            eps[i][i] = n*n;
         }
         Self { t: eps }
     }
