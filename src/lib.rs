@@ -211,6 +211,43 @@ fn stack_rt_director<'py>(
     to_arrays(py, &wl, results)
 }
 
+/// 2x2 Jones matrices (acting on Ex, Ey) of a director profile, neglecting reflections.
+///
+/// director: shape (nz, 3), from the input side, each layer dz thick
+/// Returns an array of shape (n_wavelengths, 2, 2).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn jones_director<'py>(
+    py: Python<'py>,
+    director: PyReadonlyArray2<'py, f64>,
+    no: C,
+    ne: C,
+    dz: f64,
+    wavelengths: PyReadonlyArray1<'py, f64>,
+    beta: f64,
+    phi: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let dir = director.as_array();
+    if dir.ncols() != 3 {
+        return Err(PyValueError::new_err(format!(
+            "director must have shape (nz, 3), got {:?}", dir.shape()
+        )));
+    }
+    let layers = dtmmx_core::director::director_layers(dir, no, ne, dz);
+    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();
+    let results = py.detach(|| dtmmx_core::jones::jones_many(&layers, &wl, beta, phi));
+    let mut out = Array3::<C>::zeros((wl.len(), 2, 2));
+    for (k, res) in results.into_iter().enumerate() {
+        let j = res.ok_or_else(|| PyValueError::new_err("singular mode matrix"))?;
+        for i in 0..2 {
+            for l in 0..2 {
+                out[[k, i, l]] = j[i][l];
+            }
+        }
+    }
+    Ok(out.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -218,6 +255,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt_d, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_director, m)?)?;
     m.add_function(wrap_pyfunction!(spectrum_to_rgb, m)?)?;
+    m.add_function(wrap_pyfunction!(jones_director, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

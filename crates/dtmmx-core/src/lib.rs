@@ -2,6 +2,7 @@ pub mod color;
 pub mod director;
 pub mod dispersion;
 pub mod eig;
+pub mod jones;
 pub mod material;
 pub mod modes;
 pub mod smatrix;
