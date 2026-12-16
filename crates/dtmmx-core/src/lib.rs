@@ -1,4 +1,5 @@
 pub mod color;
+pub mod diffraction;
 pub mod director;
 pub mod dispersion;
 pub mod eig;

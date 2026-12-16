@@ -248,6 +248,26 @@ fn jones_director<'py>(
     Ok(out.into_pyarray(py))
 }
 
+/// Propagates a scalar field through a homogeneous medium (angular-spectrum method).
+///
+/// field:     complex array of shape (ny, nx), sampled every `pixelsize`
+/// n:         refractive index of the medium (complex allowed)
+/// dz:        propagation distance; all lengths in the unit of `wavelength`
+/// Returns the propagated field as a new array (the input is not modified).
+#[pyfunction]
+fn propagate_scalar<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray2<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    n: C,
+    dz: f64,
+) -> Bound<'py, PyArray2<C>> {
+    let mut f = field.as_array().to_owned();
+    py.detach(|| dtmmx_core::diffraction::propagate_scalar(&mut f, pixelsize, wavelength, n, dz));
+    f.into_pyarray(py)
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -256,6 +276,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt_director, m)?)?;
     m.add_function(wrap_pyfunction!(spectrum_to_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(jones_director, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_scalar, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
