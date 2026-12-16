@@ -61,6 +61,10 @@ fn wilkinson(a: C, b: C, c: C, d: C) -> C {
 
 /// Eigenvalues of a general complex 4x4 matrix (in no particular order).
 pub fn eigvals4(a: &Mat4) -> [C; 4] {
+    // NaN or infinite input: no eigenvalues to find, and QR would never converge
+    if a.iter().flatten().any(|x| !x.is_finite()) {
+        return [C::new(f64::NAN, f64::NAN); 4];
+    }
     let mut h = hessenberg(a);
     let scale = h.iter().flatten().fold(0.0f64, |m, v| m.max(v.norm())).max(f64::MIN_POSITIVE);
     let eps = f64::EPSILON;

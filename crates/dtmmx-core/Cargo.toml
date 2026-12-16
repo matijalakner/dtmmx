@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ndarray = "0.17"
 num-complex = "0.4"
 rayon = "1.12.0"
