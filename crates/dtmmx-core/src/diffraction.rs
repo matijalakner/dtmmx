@@ -4,8 +4,17 @@ use rustfft::FftPlanner;
 use std::f64::consts::PI;
 use crate::jones::{forward_modes, layer_jones};
 use crate::stack::inv2;
-use crate::{Epsilon, C};
+use crate::{Epsilon, C, ZERO};
 use ndarray::{Array2, Array3, Axis};
+
+
+/// Helpers
+fn mul2(a: &[[C; 2]; 2], b: &[[C; 2]; 2]) -> [[C; 2]; 2] {
+    [
+        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
+    ]
+}
 
 /// In-place 2D FFT of `data` (shape (ny, nx)). The inverse is normalized by 1/(nx·ny),
 /// so that `fft2(inverse = true)` exactly undoes `fft2(inverse = false)`.
@@ -118,6 +127,89 @@ pub fn propagate_vector(field: &mut Array3<C>, pixelsize: f64, wavelength: f64, 
     field.index_axis_mut(Axis(0), 0).assign(&ex);
     field.index_axis_mut(Axis(0), 1).assign(&ey);
     true
+}
+
+/// Mean dielectric tensor of a layer: the "effective medium" used for the diffraction step.
+pub fn mean_epsilon(eps: &Array2<Epsilon>) -> Epsilon {
+    let mut t = [[ZERO; 3]; 3];
+    for e in eps.iter() {
+        for i in 0..3 {
+            for j in 0..3 {
+                t[i][j] += e.t[i][j];
+            }
+        }
+    }
+    let n = eps.len() as f64; // number of pixels, once
+    for row in t.iter_mut() {
+        for v in row.iter_mut() {
+            *v /= n;
+        }
+    }
+    Epsilon { t }
+}
+
+/// Propagates a vector field (2, ny, nx) through one thin inhomogeneous layer, whose dielectric
+/// tensor `eps` (ny, nx) varies from pixel to pixel, with a symmetric split-step:
+///     1. half the thickness in the affective (mean) medium, in Fourier space (diffraction),
+///     2. a local correction in real space: each pixel's own 2x2 Jones matrix for the full
+///        thickness, devided by that of the effective medium (both at the beam direction beta0, phi0),
+///     3. the other half in the effective medium.
+/// Accurate when the layer is thin compared with the scale on which the field diffracts;
+/// a thick layer is split into several thin ones.
+#[allow(clippy::too_many_arguments)]
+pub fn propagate_inhomogeneous(
+    field: &mut Array3<C>,
+    pixelsize: f64,
+    wavelength: f64,
+    eps: &Array2<Epsilon>,
+    dz: f64,
+    beta0: f64,
+    phi0: f64,
+) -> bool {
+    use rayon::prelude::*;
+    let eff = mean_epsilon(eps);
+    let kd = 2.0 * PI / wavelength * dz;
+
+    // 1. diffraction in the effective medium, first half
+    if !propagate_vector(field, pixelsize, wavelength, &eff, dz/2.0) {
+        return false;
+    }
+
+    // 2. local correction: J_pixel * J_eff-1, at the beam direction
+    let (a_eff, e_eff) = forward_modes(&eff, beta0, phi0);
+    let j_eff = match inv2(&e_eff) {
+        Some(ei) => layer_jones(&a_eff, &e_eff, &ei, kd),
+        None => return false,
+    };
+    let j_eff_inv = match inv2(&j_eff) {
+        Some(m) => m,
+        None => return false,
+    };
+    let corrections: Vec<Option<[[C; 2]; 2]>> = eps
+        .as_slice()
+        .expect("eps must be contiguous")
+        .par_iter()
+        .map(|e| {
+            let (a, m) = forward_modes(e, beta0, phi0);
+            let mi = inv2(&m)?;
+            Some(mul2(&layer_jones(&a, &m, &mi, kd), &j_eff_inv))
+        })
+        .collect();
+    let (_, ny, nx) = field.dim();
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let c = match corrections[iy*nx + ix] {
+                Some(c) => c,
+                None => return false,
+            };
+            let (a, b) = (field[[0, iy, ix]], field[[1, iy, ix]]);
+            field[[0, iy, ix]] = c[0][0]*a + c[0][1]*b;
+            field[[1, iy, ix]] = c[1][0]*a + c[1][1]*b;
+        }
+    }
+    
+    // 3. diffraction in the effective medium, second half
+    propagate_vector(field, pixelsize, wavelength, &eff, dz/2.0)
 }
 
 #[cfg(test)]
@@ -293,5 +385,95 @@ mod vector_tests {
                  shift_e, shift_o, dz * tan_rho);
         assert!((shift_e.abs() / (dz * tan_rho) - 1.0).abs() < 0.02);
         assert!(shift_o.abs() < 1.0);
+    }
+}
+
+#[cfg(test)]
+mod inhomogeneous_tests {
+    use super::*;
+    use crate::director::director_to_epsilon;
+    use crate::ZERO;
+
+    #[test]
+    fn homogeneous_layer_equals_plain_propagation() {
+        // if every pixel is the same, the correction is the identity
+        let (n, d, wl, dz) = (32, 100.0, 500.0, 2000.0);
+        let eps1 = Epsilon::from_principal(
+            [C::new(2.25, 0.0), C::new(2.25, 0.0), C::new(2.89, 0.0)], 0.0, 0.7, 0.2);
+        let eps = Array2::from_elem((n, n), eps1);
+        let c = n as f64 / 2.0;
+        let start = Array3::from_shape_fn((2, n, n), |(k, i, j)| {
+            let r2 = ((j as f64 - c).powi(2) + (i as f64 - c).powi(2)) * d * d;
+            if k == 0 { C::new((-r2 / 1.0e6).exp(), 0.0) } else { ZERO }
+        });
+        let (mut a, mut b) = (start.clone(), start);
+        assert!(propagate_inhomogeneous(&mut a, d, wl, &eps, dz, 0.0, 0.0));
+        assert!(propagate_vector(&mut b, d, wl, &eps1, dz));
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x - y).norm() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn polarization_grating_sends_circular_light_into_one_order() {
+        // Pancharatnam–Berry grating: in-plane director rotating along x, φ(x) = πx/Λ,
+        // half-wave retardation. Circularly polarized light goes (almost) entirely into
+        // one first diffraction order, with opposite handedness.
+        let (nx, ny, d, wl) = (200, 4, 100.0, 550.0); // Λ = 20 µm = 200 pixels
+        let (no, ne) = (C::new(1.5, 0.0), C::new(1.6, 0.0));
+        let thickness = wl / (2.0 * 0.1); // Δn·d = λ/2
+        let eps = Array2::from_shape_fn((ny, nx), |(_, j)| {
+            let phi = PI * j as f64 / nx as f64; // director turns by π over one period
+            director_to_epsilon([phi.cos(), phi.sin(), 0.0], no, ne)
+        });
+        let s = 1.0 / 2f64.sqrt();
+        let mut f = Array3::from_shape_fn((2, ny, nx), |(k, _, _)| {
+            if k == 0 { C::new(s, 0.0) } else { C::new(0.0, s) }
+        });
+        let steps = 10;
+        for _ in 0..steps {
+            assert!(propagate_inhomogeneous(&mut f, d, wl, &eps, thickness / steps as f64, 0.0, 0.0));
+        }
+        // power per diffraction order: FFT along x
+        let mut ex = f.index_axis(Axis(0), 0).to_owned();
+        let mut ey = f.index_axis(Axis(0), 1).to_owned();
+        fft2(&mut ex, false);
+        fft2(&mut ey, false);
+        let order = |m: usize| ex[[0, m]].norm_sqr() + ey[[0, m]].norm_sqr();
+        let total: f64 = (0..nx).map(order).sum();
+        let (p_plus, p_zero, p_minus) = (order(1) / total, order(0) / total, order(nx - 1) / total);
+        println!("orders: -1: {:.4}, 0: {:.4}, +1: {:.4}", p_minus, p_zero, p_plus);
+        assert!(p_plus.max(p_minus) > 0.99);
+    }
+
+    #[test]
+    fn splitting_converges_at_second_order() {
+        // a thick layer with a director that varies along x: splitting it into more thin
+        // layers must converge, the error dropping ~4× each time the step is halved
+        let (nx, ny, d, wl) = (128, 2, 100.0, 550.0);
+        let (no, ne) = (C::new(1.5, 0.0), C::new(1.7, 0.0));
+        let eps = Array2::from_shape_fn((ny, nx), |(_, j)| {
+            let theta = 0.6 * (2.0 * PI * j as f64 / nx as f64).sin(); // tilt varies along x
+            director_to_epsilon([theta.sin(), 0.0, theta.cos()], no, ne)
+        });
+        let start = Array3::from_shape_fn((2, ny, nx), |(k, _, _)| {
+            if k == 0 { C::new(1.0, 0.0) } else { ZERO }
+        });
+        let thickness = 8000.0;
+        let run = |steps: usize| {
+            let mut f = start.clone();
+            for _ in 0..steps {
+                assert!(propagate_inhomogeneous(&mut f, d, wl, &eps, thickness / steps as f64, 0.0, 0.0));
+            }
+            f
+        };
+        let reference = run(256);
+        let err = |steps: usize| {
+            let f = run(steps);
+            f.iter().zip(reference.iter()).map(|(a, b)| (a - b).norm_sqr()).sum::<f64>().sqrt()
+        };
+        let (e8, e16, e32) = (err(8), err(16), err(32));
+        println!("errors: 8 steps {:.2e}, 16 steps {:.2e}, 32 steps {:.2e}", e8, e16, e32);
+        assert!(e8 / e16 > 3.0 && e16 / e32 > 3.0);
     }
 }

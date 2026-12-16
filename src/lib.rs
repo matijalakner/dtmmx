@@ -4,7 +4,7 @@ use dtmmx_core::smatrix::stack_rt_many;
 use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
 use numpy::ndarray::{Array2, Array3, Axis};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -301,6 +301,59 @@ fn propagate_vector<'py>(
     Ok(f.into_pyarray(py))
 }
 
+/// Propagates a vector field (Ex, Ey) through a liquid-crystal sample whose director varies
+/// in all three directions (split-step diffraction method; reflections neglected).
+///
+/// field:     complex array (2, ny, nx), sampled every `pixelsize`
+/// director:  array (nz, ny, nx, 3), layer by layer from the input side, each `dz` thick
+/// no, ne:    ordinary and extraordinary refractive indices
+/// beta, phi: direction of the incoming beam (0, 0 = normal incidence)
+/// Returns the field after the sample.
+#[pyfunction]
+#[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, beta = 0.0, phi = 0.0))]
+#[allow(clippy::too_many_arguments)]
+fn propagate_director<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    director: PyReadonlyArray4<'py, f64>,
+    no: C,
+    ne: C,
+    dz: f64,
+    beta: f64,
+    phi: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let dir = director.as_array();
+    let (_, ny, nx) = f.dim();
+    let (nz, dy, dx, three) = dir.dim();
+    if f.dim().0 != 2 || three != 3 || (dy, dx) != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "need field (2, ny, nx) and director (nz, ny, nx, 3) with the same ny, nx; got {:?} and {:?}",
+            f.shape(), dir.shape()
+        )));
+    }
+    // dielectric tensors of every layer, built while we may still read numpy's memory
+    let layers: Vec<Array2<Epsilon>> = (0..nz)
+        .map(|k| {
+            Array2::from_shape_fn((ny, nx), |(i, j)| {
+                let n = [dir[[k, i, j, 0]], dir[[k, i, j, 1]], dir[[k, i, j, 2]]];
+                dtmmx_core::director::director_to_epsilon(n, no, ne)
+            })
+        })
+        .collect();
+    let ok = py.detach(|| {
+        layers.iter().all(|eps| {
+            dtmmx_core::diffraction::propagate_inhomogeneous(&mut f, pixelsize, wavelength, eps, dz, beta, phi)
+        })
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -311,6 +364,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(jones_director, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_scalar, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_vector, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_director, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
