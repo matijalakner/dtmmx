@@ -4,7 +4,7 @@ use dtmmx_core::smatrix::stack_rt_many;
 use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
 use numpy::ndarray::{Array2, Array3, Axis};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -268,6 +268,39 @@ fn propagate_scalar<'py>(
     f.into_pyarray(py)
 }
 
+/// Propagates a vector field (Ex, Ey) through a homogeneous, possibly anisotropic layer
+/// (2x2 Jones method for every plane-wave component; reflections neglected).
+///
+/// field:      complex array of shape (2, ny, nx): Ex and Ey, sampled every `pixelsize`
+/// eps:        principal values (e1, e2, e3) of the dielectric tensor
+/// angles:     Euler angles (psi, theta, phi) of the tensor
+/// dz:         thickness; all lengths in the unit of `wavelength`
+/// Returns the propagated field as a new array.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn propagate_vector<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    eps: [C; 3],
+    angles: (f64, f64, f64),
+    dz: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    if f.dim().0 != 2 {
+        return Err(PyValueError::new_err(format!(
+            "field must have shape (2, ny, nx), got {:?}", f.shape()
+        )));
+    }
+    let e = Epsilon::from_principal(eps, angles.0, angles.1, angles.2);
+    let ok = py.detach(|| dtmmx_core::diffraction::propagate_vector(&mut f, pixelsize, wavelength, &e, dz));
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -277,6 +310,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spectrum_to_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(jones_director, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_scalar, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_vector, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

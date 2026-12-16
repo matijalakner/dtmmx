@@ -1,9 +1,11 @@
 //! Diffraction on a 2D grid: 2D FFT and angular-spectrum propagation (scalar field).
 
-use crate::C;
-use ndarray::{Array2, Axis};
 use rustfft::FftPlanner;
 use std::f64::consts::PI;
+use crate::jones::{forward_modes, layer_jones};
+use crate::stack::inv2;
+use crate::{Epsilon, C};
+use ndarray::{Array2, Array3, Axis};
 
 /// In-place 2D FFT of `data` (shape (ny, nx)). The inverse is normalized by 1/(nx·ny),
 /// so that `fft2(inverse = true)` exactly undoes `fft2(inverse = false)`.
@@ -62,6 +64,60 @@ pub fn propagate_scalar(field: &mut Array2<C>, pixelsize: f64, wavelength: f64, 
         *v *= (C::i() * kz * dz).exp();
     }
     fft2(field, true)
+}
+
+/// Propagates a vector field E = (Ex, Ey) (shape (2, ny, nx)) a distance `dz` through a
+/// homogeneous, possibly anisotropic medium with the 2x2 Jones method, plane wave by plane wave:
+/// each Fourier component (kx, ky) is a plane wave with beta = |k⊥|/k0 and azimuth atan2(ky, kx).
+/// Reflections are neglected. Returns false if a mode matrix could not be inverted.
+pub fn propagate_vector(field: &mut Array3<C>, pixelsize: f64, wavelength: f64, eps: &Epsilon, dz: f64) -> bool {
+    use rayon::prelude::*;
+    let (_, ny, nx) = field.dim();
+    let k0 = 2.0 * PI / wavelength;
+    let kx = fft_k(nx, pixelsize);
+    let ky = fft_k(ny, pixelsize);
+
+    // 1. into plane waves
+    let mut ex = field.index_axis(Axis(0), 0).to_owned();
+    let mut ey = field.index_axis(Axis(0), 1).to_owned();
+    fft2(&mut ex, false);
+    fft2(&mut ey, false);
+
+    // 2. one 2x2 Jones matrix per Fourier component, computed in parallel over rows
+    let rows: Vec<Option<Vec<[[C; 2]; 2]>>> = (0..ny)
+        .into_par_iter()
+        .map(|iy| {
+            (0..nx)
+                .map(|ix| {
+                    let beta = (kx[ix] * kx[ix] + ky[iy] * ky[iy]).sqrt() / k0;
+                    let phi = ky[iy].atan2(kx[ix]);
+                    let (alpha, e) = forward_modes(eps, beta, phi);
+                    let e_inv = inv2(&e)?;
+                    Some(layer_jones(&alpha, &e, &e_inv, k0 * dz))
+                })
+                .collect()
+        })
+        .collect();
+
+    // 3. apply them: (Ex, Ey) → J · (Ex, Ey) for every component
+    for (iy, row) in rows.into_iter().enumerate() {
+        let row = match row {
+            Some(r) => r,
+            None => return false,
+        };
+        for (ix, j) in row.into_iter().enumerate() {
+            let (a, b) = (ex[[iy, ix]], ey[[iy, ix]]);
+            ex[[iy, ix]] = j[0][0] * a + j[0][1] * b;
+            ey[[iy, ix]] = j[1][0] * a + j[1][1] * b;
+        }
+    }
+
+    // 4. back to an image
+    fft2(&mut ex, true);
+    fft2(&mut ey, true);
+    field.index_axis_mut(Axis(0), 0).assign(&ex);
+    field.index_axis_mut(Axis(0), 1).assign(&ey);
+    true
 }
 
 #[cfg(test)]
@@ -136,5 +192,106 @@ mod tests {
         println!("width {:.1} nm, expected {:.1} nm", width(&f), expected);
         assert!((width(&f) / expected - 1.0).abs() < 0.01);
         assert!((power(&f) / p0 - 1.0).abs() < 1e-10); // nothing lost: all components propagate
+    }
+}
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+    use crate::jones::jones_many;
+    use crate::stack::Layer;
+    use crate::ZERO;
+
+    fn uniaxial(theta: f64, phi: f64) -> Epsilon {
+        Epsilon::from_principal([C::new(2.25, 0.0), C::new(2.25, 0.0), C::new(2.89, 0.0)], 0.0, theta, phi)
+    }
+
+    #[test]
+    fn plane_wave_matches_1d_jones() {
+        // a single plane wave on the grid must behave exactly like the 1D Jones solver
+        let (n, d, wl, dz) = (32, 100.0, 500.0, 4000.0);
+        let (kx, ky) = (fft_k(n, d)[3], fft_k(n, d)[n - 2]);
+        let k0 = 2.0 * PI / wl;
+        let (beta, phi) = ((kx * kx + ky * ky).sqrt() / k0, ky.atan2(kx));
+        let eps = uniaxial(0.8, 0.3);
+        let (a, b) = (C::new(0.6, 0.0), C::new(0.0, 0.8)); // some polarization
+        let mut f = Array3::from_shape_fn((2, n, n), |(c, i, j)| {
+            let w = (C::i() * (kx * j as f64 * d + ky * i as f64 * d)).exp();
+            if c == 0 { a * w } else { b * w }
+        });
+        let start = f.clone();
+        assert!(propagate_vector(&mut f, d, wl, &eps, dz));
+        let jm = jones_many(&[Layer { eps, thickness: dz }], &[wl], beta, phi)[0].unwrap();
+        for i in 0..n {
+            for j in 0..n {
+                let (sa, sb) = (start[[0, i, j]], start[[1, i, j]]);
+                assert!((f[[0, i, j]] - (jm[0][0] * sa + jm[0][1] * sb)).norm() < 1e-9);
+                assert!((f[[1, i, j]] - (jm[1][0] * sa + jm[1][1] * sb)).norm() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn isotropic_medium_equals_scalar_propagation() {
+        // x-polarized Gaussian through isotropic glass: Ex must behave like a scalar field
+        let (n, d, wl, dz) = (64, 100.0, 500.0, 5000.0);
+        let c = n as f64 / 2.0;
+        let g = Array2::from_shape_fn((n, n), |(i, j)| {
+            let (x, y) = ((j as f64 - c) * d, (i as f64 - c) * d);
+            C::new((-(x * x + y * y) / 1.0e6).exp(), 0.0) // exp(-r²/(1 µm)²), lengths in nm
+        });
+
+        // vector propagation of (g, 0)
+        let mut f = Array3::from_shape_fn((2, n, n), |(k, i, j)| if k == 0 { g[[i, j]] } else { ZERO });
+        assert!(propagate_vector(&mut f, d, wl, &Epsilon::isotropic(1.5), dz));
+
+        // scalar propagation of g
+        let mut s = g.clone();
+        propagate_scalar(&mut s, d, wl, C::new(1.5, 0.0), dz);
+
+        for i in 0..n {
+            for j in 0..n {
+                assert!((f[[0, i, j]] - s[[i, j]]).norm() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn birefringent_walk_off() {
+        // optic axis in the xz plane at 45°: the x-polarized (extraordinary) beam walks off
+        // sideways by dz·tan ρ, the y-polarized (ordinary) beam goes straight
+        let (n, d, wl, dz) = (256, 100.0, 500.0, 20_000.0);
+        let eps = uniaxial(PI / 4.0, 0.0);
+        let c = n as f64 / 2.0;
+
+        let gauss = |i: usize, j: usize| {
+            let (x, y) = ((j as f64 - c) * d, (i as f64 - c) * d);
+            C::new((-(x * x + y * y) / (5000.0f64).powi(2)).exp(), 0.0)
+        };
+        // <x> = Σ x·|E|² / Σ |E|² for one field component
+        let centroid = |f: &Array3<C>, comp: usize| {
+            let (mut m, mut p) = (0.0, 0.0);
+            for i in 0..n {
+                for j in 0..n {
+                    let w = f[[comp, i, j]].norm_sqr();
+                    m += (j as f64 - c) * d * w;
+                    p += w;
+                }
+            }
+            m / p
+        };
+
+        let mut fe = Array3::from_shape_fn((2, n, n), |(k, i, j)| if k == 0 { gauss(i, j) } else { ZERO });
+        let mut fo = Array3::from_shape_fn((2, n, n), |(k, i, j)| if k == 1 { gauss(i, j) } else { ZERO });
+        assert!(propagate_vector(&mut fe, d, wl, &eps, dz));
+        assert!(propagate_vector(&mut fo, d, wl, &eps, dz));
+
+        let (no2, ne2) = (2.25, 2.89);
+        let tan_rho = (ne2 - no2) / (ne2 + no2); // walk-off angle for an optic axis at 45°
+        let (shift_e, shift_o) = (centroid(&fe, 0), centroid(&fo, 1));
+        println!("e shift {:.1} nm, o shift {:.1} nm, expected |e shift| {:.1} nm",
+                 shift_e, shift_o, dz * tan_rho);
+        assert!((shift_e.abs() / (dz * tan_rho) - 1.0).abs() < 0.02);
+        assert!(shift_o.abs() < 1.0);
     }
 }
