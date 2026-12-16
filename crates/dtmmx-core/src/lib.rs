@@ -1,3 +1,4 @@
+pub mod color;
 pub mod director;
 pub mod dispersion;
 pub mod eig;

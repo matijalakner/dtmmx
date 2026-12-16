@@ -3,8 +3,8 @@ use dtmmx_core::Epsilon;
 use dtmmx_core::smatrix::stack_rt_many;
 use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
-use numpy::ndarray::Array3;
-use numpy::{IntoPyArray, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::ndarray::{Array2, Array3, Axis};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -73,6 +73,35 @@ impl PyMaterial {
     }
 }
 
+/// sRGB colours of spectra under D65 illumination.
+///
+/// wavelengths: equally spaced, in nm, shape (n,)
+/// spectra:     transmittance or reflectance, shape (m, n), one spectrum per row
+/// Returns an array of shape (m, 3) with sRGB values in [0, 1].
+#[pyfunction]
+fn spectrum_to_rgb<'py>(
+    py: Python<'py>,
+    wavelengths: PyReadonlyArray1<'py, f64>,
+    spectra: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let wl = wavelengths.as_slice()?;
+    let spec = spectra.as_array();
+    if spec.ncols() != wl.len() {
+        return Err(PyValueError::new_err(format!(
+            "spectra have {} columns but there are {} wavelengths", spec.ncols(), wl.len()
+        )));
+    }
+    let mut out = Array2::<f64>::zeros((spec.nrows(), 3));
+    for (row, mut rgb) in spec.outer_iter().zip(out.axis_iter_mut(Axis(0))) {
+        let s: Vec<f64> = row.iter().copied().collect();
+        let c = dtmmx_core::color::xyz_to_srgb(dtmmx_core::color::spectrum_to_xyz(wl, &s));
+        for k in 0..3 {
+            rgb[k] = c[k];
+        }
+    }
+    Ok(out.into_pyarray(py))
+}
+
 /// Reflection and transmission amplitude matrices for each wavelength.
 ///
 /// layers: list of (eps_principal [e1, e2, e3], (psi, theta, phi), thickness)
@@ -96,7 +125,7 @@ fn stack_rt<'py>(
         })
         .collect();
 
-    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();           // borrow numpy's memory directly, no copy
+    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();           // copy, so Rust can use it after releasing Python's lock
     let (cin, cout) = (Epsilon::isotropic_complex(n_in), Epsilon::isotropic_complex(n_out));
     let results = py.detach(|| stack_rt_many(&cin, &layers, &cout, &wl, beta, phi));
     to_arrays(py, &wl, results)
@@ -188,6 +217,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_d, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_director, m)?)?;
+    m.add_function(wrap_pyfunction!(spectrum_to_rgb, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
