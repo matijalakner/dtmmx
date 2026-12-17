@@ -406,7 +406,7 @@ fn director_layers_3d(
 
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
-fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_d, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_director, m)?)?;

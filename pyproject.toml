@@ -9,5 +9,6 @@ requires-python = ">=3.9"
 dependencies = ["numpy"]
 
 [tool.maturin]
-bindings = "pyo3"
+python-source = "python"
+module-name = "dtmmx._core"
 features = ["pyo3/extension-module"]

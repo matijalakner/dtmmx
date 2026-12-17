@@ -1,0 +1,124 @@
+"""Describing a liquid-crystal sample once, and computing with it.
+
+Lengths are in nm, angles in radians. The director array has shape (nz, ny, nx, 3),
+layer by layer from the side where the light enters.
+"""
+
+from dataclasses import dataclass
+from typing import Callable, Optional, Union
+
+import numpy as np
+
+from . import _core
+
+#: A refractive index: a number (real or complex) or a dispersion model n(λ).
+Index = Union[float, complex, Callable[[float], complex]]
+
+
+def _at(n: Index, wavelength: float) -> complex:
+    """Evaluates a refractive index at a wavelength (a number is used as it is)."""
+    return complex(n(wavelength)) if callable(n) else complex(n)
+
+
+# ---------------------------------------------------------------------------
+# director fields
+# ---------------------------------------------------------------------------
+
+def planar(shape, angle=0.0):
+    """Uniform planar director, in the plane of the cell at `angle` to x. shape = (nz, ny, nx)."""
+    d = np.zeros(tuple(shape) + (3,))
+    d[..., 0] = np.cos(angle)
+    d[..., 1] = np.sin(angle)
+    return d
+
+
+def homeotropic(shape):
+    """Uniform director along z (perpendicular to the cell). shape = (nz, ny, nx)."""
+    d = np.zeros(tuple(shape) + (3,))
+    d[..., 2] = 1.0
+    return d
+
+
+def twisted(shape, twist=np.pi / 2, angle=0.0):
+    """Planar director twisting linearly by `twist` from the top to the bottom layer."""
+    nz = shape[0]
+    phi = angle + (np.arange(nz) + 0.5) / nz * twist   # one angle per layer, shape (nz,)
+    d = np.zeros(tuple(shape) + (3,))
+    d[..., 0] = np.cos(phi)[:, None, None]             # broadcast over (ny, nx)
+    d[..., 1] = np.sin(phi)[:, None, None]
+    return d
+
+# ---------------------------------------------------------------------------
+# the sample
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Sample:
+    """A liquid-crystal layer, optionally on a mirror.
+
+    director:   (nz, ny, nx, 3) array, top layer first
+    thickness:  total thickness of the LC layer (nm)
+    pixelsize:  lateral size of one pixel (nm)
+    no, ne:     ordinary and extraordinary index (numbers or dispersion models)
+    mirror:     refractive index of a mirror under the LC (None: no mirror, transmission)
+    betamax:    plane waves with beta >= betamax are dropped
+    """
+
+    director: np.ndarray
+    thickness: float
+    pixelsize: float
+    no: Index = 1.5
+    ne: Index = 1.6
+    mirror: Optional[Index] = None
+    betamax: float = 0.9
+
+    def __post_init__(self):
+        self.director = np.ascontiguousarray(self.director, dtype=float)
+        if self.director.ndim != 4 or self.director.shape[-1] != 3:
+            raise ValueError(f"director must have shape (nz, ny, nx, 3), got {self.director.shape}")
+        if self.thickness <= 0 or self.pixelsize <= 0:
+            raise ValueError("thickness and pixelsize must be positive")
+
+    @property
+    def shape(self):
+        """(ny, nx) of the field grid."""
+        return self.director.shape[1:3]
+
+    @property
+    def dz(self):
+        """Thickness of one layer."""
+        return self.thickness / self.director.shape[0]
+
+    def plane_wave(self, polarizer: float = 0.0):
+        """Uniform illumination, linearly polarized at angle `polarizer` to x."""
+        ny, nx = self.shape
+        field = np.zeros((2, ny, nx), complex)
+        field[0] = np.cos(polarizer)
+        field[1] = np.sin(polarizer)
+        return field
+
+    def output(self, field, wavelength: float, beta: float = 0.0, phi: float = 0.0):
+        """The field after the sample: reflected if there is a mirror, transmitted otherwise."""
+        no, ne = _at(self.no, wavelength), _at(self.ne, wavelength)
+        field = np.ascontiguousarray(field, dtype=complex)
+        if self.mirror is None:
+            return _core.propagate_director(field, self.pixelsize, wavelength, self.director,
+                                            no, ne, self.dz, beta, phi)
+        return _core.reflect_director(field, self.pixelsize, wavelength, self.director,
+                                      no, ne, self.dz, _at(self.mirror, wavelength),
+                                      beta, phi, self.betamax)
+
+    def intensity(self, wavelength: float, polarizer: float = 0.0, analyzer: float = np.pi / 2):
+        """Image (ny, nx) at one wavelength, between a polarizer and an analyzer (angles to x)."""
+        out = self.output(self.plane_wave(polarizer), wavelength)
+        a = np.array([np.cos(analyzer), np.sin(analyzer)])
+        return abs(a[0] * out[0] + a[1] * out[1]) ** 2
+
+    def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2):
+        """Colour image (ny, nx, 3), sRGB, under D65 light, between polarizer and analyzer."""
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        ny, nx = self.shape
+        spectra = np.empty((ny * nx, len(wavelengths)))
+        for k, wl in enumerate(wavelengths):
+            spectra[:, k] = self.intensity(wl, polarizer, analyzer).ravel()
+        return _core.spectrum_to_rgb(wavelengths, spectra).reshape(ny, nx, 3)
