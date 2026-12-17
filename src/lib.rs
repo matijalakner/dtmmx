@@ -325,24 +325,7 @@ fn propagate_director<'py>(
     phi: f64,
 ) -> PyResult<Bound<'py, PyArray3<C>>> {
     let mut f = field.as_array().to_owned();
-    let dir = director.as_array();
-    let (_, ny, nx) = f.dim();
-    let (nz, dy, dx, three) = dir.dim();
-    if f.dim().0 != 2 || three != 3 || (dy, dx) != (ny, nx) {
-        return Err(PyValueError::new_err(format!(
-            "need field (2, ny, nx) and director (nz, ny, nx, 3) with the same ny, nx; got {:?} and {:?}",
-            f.shape(), dir.shape()
-        )));
-    }
-    // dielectric tensors of every layer, built while we may still read numpy's memory
-    let layers: Vec<Array2<Epsilon>> = (0..nz)
-        .map(|k| {
-            Array2::from_shape_fn((ny, nx), |(i, j)| {
-                let n = [dir[[k, i, j, 0]], dir[[k, i, j, 1]], dir[[k, i, j, 2]]];
-                dtmmx_core::director::director_to_epsilon(n, no, ne)
-            })
-        })
-        .collect();
+    let layers = director_layers_3d(&f, director, no, ne)?;
     let ok = py.detach(|| {
         layers.iter().all(|eps| {
             dtmmx_core::diffraction::propagate_inhomogeneous(&mut f, pixelsize, wavelength, eps, dz, beta, phi)
@@ -352,6 +335,69 @@ fn propagate_director<'py>(
         return Err(PyValueError::new_err("a mode matrix could not be inverted"));
     }
     Ok(f.into_pyarray(py))
+}
+
+/// Reflection from a liquid-crystal sample on a mirror: down through the sample, off the
+/// mirror, back up (split-step diffraction both ways; multiple reflections neglected).
+///
+/// field:     incoming field (Ex, Ey), complex array (2, ny, nx)
+/// director:  (nz, ny, nx, 3), top layer first, each `dz` thick
+/// n_mirror:  complex refractive index of the mirror (e.g. silver)
+/// betamax:   plane waves with beta >= betamax are removed (default 0.9)
+/// Returns the reflected field (Ex, Ey) at the top of the sample.
+#[pyfunction]
+#[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, n_mirror, beta = 0.0, phi = 0.0, betamax = 0.9))]
+#[allow(clippy::too_many_arguments)]
+fn reflect_director<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    director: PyReadonlyArray4<'py, f64>,
+    no: C,
+    ne: C,
+    dz: f64,
+    n_mirror: C,
+    beta: f64,
+    phi: f64,
+    betamax: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let layers = director_layers_3d(&f, director, no, ne)?;
+    let mirror = Epsilon::isotropic_complex(n_mirror);
+    let ok = py.detach(|| {
+        dtmmx_core::reflection::reflect_sample(&mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax)
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
+/// Checks shapes and builds one Array2<Epsilon> per layer from a (nz, ny, nx, 3) director.
+fn director_layers_3d(
+    field: &numpy::ndarray::Array3<C>,
+    director: PyReadonlyArray4<'_, f64>,
+    no: C,
+    ne: C,
+) -> PyResult<Vec<Array2<Epsilon>>> {
+    let dir = director.as_array();
+    let (_, ny, nx) = field.dim();
+    let (nz, dy, dx, three) = dir.dim();
+    if field.dim().0 != 2 || three != 3 || (dy, dx) != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "need field (2, ny, nx) and director (nz, ny, nx, 3) with the same ny, nx; got {:?} and {:?}",
+            field.shape(), dir.shape()
+        )));
+    }
+    Ok((0..nz)
+        .map(|k| {
+            Array2::from_shape_fn((ny, nx), |(i, j)| {
+                let n = [dir[[k, i, j, 0]], dir[[k, i, j, 1]], dir[[k, i, j, 2]]];
+                dtmmx_core::director::director_to_epsilon(n, no, ne)
+            })
+        })
+        .collect())
 }
 
 /// The Python module: everything registered here becomes `dtmmx.<name>`
@@ -365,6 +411,7 @@ fn dtmmx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate_scalar, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_vector, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_director, m)?)?;
+    m.add_function(wrap_pyfunction!(reflect_director, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

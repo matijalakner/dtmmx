@@ -4,6 +4,9 @@ use crate::modes::eigensystem;
 use crate::stack::{inv2, Layer, Mat2};
 use crate::{Epsilon, C, ONE, ZERO};
 
+const EX: usize = 0;
+const EY: usize = 2;
+
 fn mul(a: &Mat2, b: &Mat2) -> Mat2 {
     let mut o = [[ZERO; 2]; 2];
     for i in 0..2 {
@@ -16,15 +19,16 @@ fn mul(a: &Mat2, b: &Mat2) -> Mat2 {
     o
 }
 
-/// Forward modes of a medium, described by their transverse E field:
-/// kz of the two forward modes, and the 2x2 matrix whose columns are (Ex, Ey) of each mode.
-pub fn forward_modes(eps: &Epsilon, beta: f64, phi: f64) -> ([C; 2], Mat2) {
+/// The forward (`forward = true`) or backward mode of a medium, described by their
+/// transverse E field: their kz, and the 2x2 matrix whose columns are (Ex, Ey) of each mode.
+pub fn modes_2x2(eps: &Epsilon, beta: f64, phi: f64, forward: bool) -> ([C; 2], Mat2) {
+    let (a, b) = if forward { (0, 2) } else { (1, 3) };
     let (alpha, f) = eigensystem(eps, beta, phi);
     let e = [
-        [f[0][0], f[0][2]],
-        [f[2][0], f[2][2]],
+        [f[EX][a], f[EX][b]],
+        [f[EY][a], f[EY][b]],
     ];
-    ([alpha[0], alpha[2]], e)
+    ([alpha[a], alpha[b]], e)
 }
 
 /// Jones matrix of one layer: E · diag(e^{iα·kd}) · E⁻¹, acting on (Ex, Ey).
@@ -45,7 +49,7 @@ pub fn jones_many(layers: &[Layer], wavelengths: &[f64], beta: f64, phi: f64) ->
     use rayon::prelude::*;
     let mut modes = Vec::with_capacity(layers.len());
     for layer in layers {
-        let (alpha, e) = forward_modes(&layer.eps, beta, phi);
+        let (alpha, e) = modes_2x2(&layer.eps, beta, phi, true);
         match inv2(&e) {
             Some(e_inv) => modes.push((alpha, e, e_inv, layer.thickness)),
             None => return vec![None; wavelengths.len()],
@@ -63,6 +67,7 @@ pub fn jones_many(layers: &[Layer], wavelengths: &[f64], beta: f64, phi: f64) ->
         })
         .collect()
 }
+
 
 #[cfg(test)]
 mod tests {

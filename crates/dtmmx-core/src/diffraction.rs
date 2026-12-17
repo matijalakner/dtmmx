@@ -2,11 +2,15 @@
 
 use rustfft::FftPlanner;
 use std::f64::consts::PI;
-use crate::jones::{forward_modes, layer_jones};
+use crate::jones::{modes_2x2, layer_jones};
 use crate::stack::inv2;
 use crate::{Epsilon, C, ZERO};
 use ndarray::{Array2, Array3, Axis};
 
+/// Default largest beta (= sin of the angle in vacuum) of the plane waves that are kept.
+/// Components beyond it are removed: they are evanescent or nearly grazing, contribute
+/// nothing a microscope objective collects, and at beta = n their modes are degenerate.
+pub const DEFAULT_BETAMAX: f64 = 0.9;
 
 /// Helpers
 fn mul2(a: &[[C; 2]; 2], b: &[[C; 2]; 2]) -> [[C; 2]; 2] {
@@ -15,6 +19,8 @@ fn mul2(a: &[[C; 2]; 2], b: &[[C; 2]; 2]) -> [[C; 2]; 2] {
         [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
     ]
 }
+
+
 
 /// In-place 2D FFT of `data` (shape (ny, nx)). The inverse is normalized by 1/(nx·ny),
 /// so that `fft2(inverse = true)` exactly undoes `fft2(inverse = false)`.
@@ -75,39 +81,51 @@ pub fn propagate_scalar(field: &mut Array2<C>, pixelsize: f64, wavelength: f64, 
     fft2(field, true)
 }
 
-/// Propagates a vector field E = (Ex, Ey) (shape (2, ny, nx)) a distance `dz` through a
-/// homogeneous, possibly anisotropic medium with the 2x2 Jones method, plane wave by plane wave:
-/// each Fourier component (kx, ky) is a plane wave with beta = |k⊥|/k0 and azimuth atan2(ky, kx).
-/// Reflections are neglected. Returns false if a mode matrix could not be inverted.
 pub fn propagate_vector(field: &mut Array3<C>, pixelsize: f64, wavelength: f64, eps: &Epsilon, dz: f64) -> bool {
+    propagate_vector_dir(field, pixelsize, wavelength, eps, dz, true, DEFAULT_BETAMAX)
+}
+
+/// Like `propagate_vector`, in either direction: `forward = false` propagates the
+/// backward-travelling (upward) light from z = dz back to z = 0, using the backward modes.
+pub fn propagate_vector_dir(
+    field: &mut Array3<C>,
+    pixelsize: f64,
+    wavelength: f64,
+    eps: &Epsilon,
+    dz: f64,
+    forward: bool,
+    betamax: f64,
+) -> bool {
     use rayon::prelude::*;
+    let kd_sign = if forward { 1.0 } else { -1.0 };
     let (_, ny, nx) = field.dim();
     let k0 = 2.0 * PI / wavelength;
     let kx = fft_k(nx, pixelsize);
     let ky = fft_k(ny, pixelsize);
 
-    // 1. into plane waves
     let mut ex = field.index_axis(Axis(0), 0).to_owned();
     let mut ey = field.index_axis(Axis(0), 1).to_owned();
     fft2(&mut ex, false);
     fft2(&mut ey, false);
 
-    // 2. one 2x2 Jones matrix per Fourier component, computed in parallel over rows
     let rows: Vec<Option<Vec<[[C; 2]; 2]>>> = (0..ny)
         .into_par_iter()
         .map(|iy| {
             (0..nx)
                 .map(|ix| {
                     let beta = (kx[ix] * kx[ix] + ky[iy] * ky[iy]).sqrt() / k0;
+                    if beta >= betamax {
+                        return Some([[C::new(0.0, 0.0); 2]; 2]); // removed
+                    }
                     let phi = ky[iy].atan2(kx[ix]);
-                    let (alpha, e) = forward_modes(eps, beta, phi);
+                    let (alpha, e) = modes_2x2(eps, beta, phi, forward);
                     let e_inv = inv2(&e)?;
-                    Some(layer_jones(&alpha, &e, &e_inv, k0 * dz))
+                    Some(layer_jones(&alpha, &e, &e_inv, kd_sign * k0 * dz))
                 })
                 .collect()
         })
         .collect();
-
+    
     // 3. apply them: (Ex, Ey) → J · (Ex, Ey) for every component
     for (iy, row) in rows.into_iter().enumerate() {
         let row = match row {
@@ -156,7 +174,6 @@ pub fn mean_epsilon(eps: &Array2<Epsilon>) -> Epsilon {
 ///     3. the other half in the effective medium.
 /// Accurate when the layer is thin compared with the scale on which the field diffracts;
 /// a thick layer is split into several thin ones.
-#[allow(clippy::too_many_arguments)]
 pub fn propagate_inhomogeneous(
     field: &mut Array3<C>,
     pixelsize: f64,
@@ -166,17 +183,33 @@ pub fn propagate_inhomogeneous(
     beta0: f64,
     phi0: f64,
 ) -> bool {
+    propagate_inhomogeneous_dir(field, pixelsize, wavelength, eps, dz, beta0, phi0, true, DEFAULT_BETAMAX)
+}
+
+/// Like `propagate_inhomogeneous`, in either direction (see `propagate_vector_dir`).
+#[allow(clippy::too_many_arguments)]
+pub fn propagate_inhomogeneous_dir(
+    field: &mut Array3<C>,
+    pixelsize: f64,
+    wavelength: f64,
+    eps: &Array2<Epsilon>,
+    dz: f64,
+    beta0: f64,
+    phi0: f64,
+    forward: bool,
+    betamax: f64,
+) -> bool {
     use rayon::prelude::*;
     let eff = mean_epsilon(eps);
-    let kd = 2.0 * PI / wavelength * dz;
+    let kd = 2.0 * PI / wavelength * dz * if forward { 1.0 } else { -1.0 };
 
     // 1. diffraction in the effective medium, first half
-    if !propagate_vector(field, pixelsize, wavelength, &eff, dz/2.0) {
+    if !propagate_vector_dir(field, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax) {
         return false;
     }
-
+    
     // 2. local correction: J_pixel * J_eff-1, at the beam direction
-    let (a_eff, e_eff) = forward_modes(&eff, beta0, phi0);
+    let (a_eff, e_eff) = modes_2x2(&eff, beta0, phi0, forward);
     let j_eff = match inv2(&e_eff) {
         Some(ei) => layer_jones(&a_eff, &e_eff, &ei, kd),
         None => return false,
@@ -190,7 +223,7 @@ pub fn propagate_inhomogeneous(
         .expect("eps must be contiguous")
         .par_iter()
         .map(|e| {
-            let (a, m) = forward_modes(e, beta0, phi0);
+            let (a, m) = modes_2x2(e, beta0, phi0, forward);
             let mi = inv2(&m)?;
             Some(mul2(&layer_jones(&a, &m, &mi, kd), &j_eff_inv))
         })
@@ -209,7 +242,7 @@ pub fn propagate_inhomogeneous(
     }
     
     // 3. diffraction in the effective medium, second half
-    propagate_vector(field, pixelsize, wavelength, &eff, dz/2.0)
+    propagate_vector_dir(field, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax)
 }
 
 #[cfg(test)]
@@ -335,7 +368,8 @@ mod vector_tests {
 
         // vector propagation of (g, 0)
         let mut f = Array3::from_shape_fn((2, n, n), |(k, i, j)| if k == 0 { g[[i, j]] } else { ZERO });
-        assert!(propagate_vector(&mut f, d, wl, &Epsilon::isotropic(1.5), dz));
+        // keep every plane wave (no betamax cutoff), as propagate_scalar does
+        assert!(propagate_vector_dir(&mut f, d, wl, &Epsilon::isotropic(1.5), dz, true, f64::INFINITY));
 
         // scalar propagation of g
         let mut s = g.clone();

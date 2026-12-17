@@ -6,6 +6,7 @@ pub mod eig;
 pub mod jones;
 pub mod material;
 pub mod modes;
+pub mod reflection;
 pub mod smatrix;
 pub mod stack;
 
