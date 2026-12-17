@@ -60,6 +60,29 @@ def director_to_epsilon(director, no, ne):
     eps[zero] = (2 * no2 + ne2) / 3 * np.eye(3)
     return eps
 
+def director_to_q(director, s=1.0):
+    """Q-tensor components (..., 5) = (Qxx, Qxy, Qxz, Qyy, Qyz) of Q = S(n⊗n − I/3)."""
+    n = np.asarray(director, dtype=float)
+    n = n / np.linalg.norm(n, axis=-1, keepdims=True)          # unit director
+    x, y, z = n[..., 0], n[..., 1], n[..., 2]
+    return s * np.stack([x * x - 1 / 3,    # Qxx = S(nx·nx − 1/3)
+                         x * y,            # Qxy = S(nx·ny)
+                         x * z,            # Qxz = S(nx·nz)
+                         y * y - 1 / 3,    # Qyy = S(ny·ny − 1/3)
+                         y * z],           # Qyz = S(ny·nz)
+                        axis=-1)
+
+def q_to_director(q):
+    """Director (..., 3) and order parameter S (...) from Q components (..., 5):
+    the eigenvector of the largest eigenvalue λ, with S = 3λ/2."""
+    q = np.asarray(q, dtype=float)
+    xx, xy, xz, yy, yz = np.moveaxis(q, -1, 0)
+    m = np.stack([np.stack([xx, xy, xz], -1),
+                  np.stack([xy, yy, yz], -1),
+                  np.stack([xz, yz, -xx - yy], -1)], -2)
+    values, vectors = np.linalg.eigh(m)          # eigenvalues in ascending order
+    return vectors[..., :, -1], 1.5 * values[..., -1]
+
 # -----------------------------------------------------------------------------
 #   the image
 # -----------------------------------------------------------------------------

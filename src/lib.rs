@@ -4,7 +4,8 @@ use dtmmx_core::smatrix::stack_rt_many;
 use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
 use numpy::ndarray::{Array2, Array3, Axis};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadonlyArrayDyn};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray4, PyReadonlyArrayDyn};
+use numpy::PyReadonlyArray3 as PyRO3;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -309,7 +310,7 @@ fn propagate_scalar<'py>(
 #[allow(clippy::too_many_arguments)]
 fn propagate_vector<'py>(
     py: Python<'py>,
-    field: PyReadonlyArray3<'py, C>,
+    field: PyRO3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     eps: [C; 3],
@@ -343,7 +344,7 @@ fn propagate_vector<'py>(
 #[allow(clippy::too_many_arguments)]
 fn propagate_director<'py>(
     py: Python<'py>,
-    field: PyReadonlyArray3<'py, C>,
+    field: PyRO3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     director: PyReadonlyArray4<'py, f64>,
@@ -381,7 +382,7 @@ fn propagate_director<'py>(
 #[allow(clippy::too_many_arguments)]
 fn reflect_director<'py>(
     py: Python<'py>,
-    field: PyReadonlyArray3<'py, C>,
+    field: PyRO3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     director: PyReadonlyArray4<'py, f64>,
@@ -441,7 +442,7 @@ fn director_layers_3d(
 #[allow(clippy::too_many_arguments)]
 fn propagate_epsilon<'py>(
     py: Python<'py>,
-    field: PyReadonlyArray3<'py, C>,
+    field: PyRO3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     epsilon: PyReadonlyArrayDyn<'py, C>,
@@ -469,7 +470,7 @@ fn propagate_epsilon<'py>(
 #[allow(clippy::too_many_arguments)]
 fn reflect_epsilon<'py>(
     py: Python<'py>,
-    field: PyReadonlyArray3<'py, C>,
+    field: PyRO3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     epsilon: PyReadonlyArrayDyn<'py, C>,
@@ -491,6 +492,42 @@ fn reflect_epsilon<'py>(
     Ok(f.into_pyarray(py))
 }
 
+/// Relaxes a Q-tensor field (Landau–de Gennes, one elastic constant, gradient flow).
+///
+/// q:      (nz, ny, nx, 5) float array of (Qxx, Qxy, Qxz, Qyy, Qyz); relaxed copy is returned
+/// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids);
+///         the first and last layers must be fixed
+/// h:      grid spacings (hz, hy, hx); xi: elastic length, same unit
+/// a, b, c: bulk constants (dimensionless); steps: number of time steps
+/// Returns (q, change), change = largest change of any component in the last step.
+#[pyfunction]
+#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0))]
+#[allow(clippy::too_many_arguments)]
+fn relax_q<'py>(
+    py: Python<'py>,
+    q: PyReadonlyArray4<'py, f64>,
+    fixed: PyRO3<'py, bool>,
+    h: (f64, f64, f64),
+    xi: f64,
+    steps: usize,
+    a: f64,
+    b: f64,
+    c: f64,
+) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
+    let mut q = q.as_array().to_owned();
+    let fixed = fixed.as_array().to_owned();
+    let (nz, ny, nx, five) = q.dim();
+    if five != 5 || fixed.dim() != (nz, ny, nx) {
+        return Err(PyValueError::new_err("need q (nz, ny, nx, 5) and fixed (nz, ny, nx)"));
+    }
+    if (0..ny).any(|i| (0..nx).any(|j| !fixed[[0, i, j]] || !fixed[[nz - 1, i, j]])) {
+        return Err(PyValueError::new_err("the first and last layers must be fixed"));
+    }
+    let p = dtmmx_core::relax::QParams { a, b, c, xi, h: [h.0, h.1, h.2] };
+    let change = py.detach(|| dtmmx_core::relax::relax(&mut q, &fixed, &p, p.max_dt(), steps));
+    Ok((q.into_pyarray(py), change))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -505,6 +542,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reflect_director, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
+    m.add_function(wrap_pyfunction!(relax_q, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

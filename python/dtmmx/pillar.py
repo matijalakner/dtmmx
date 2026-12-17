@@ -20,7 +20,7 @@ from typing import Optional
 import numpy as np
 
 from . import _core
-from .sample import Imaging, Index, _at, director_to_epsilon
+from .sample import Imaging, Index, _at, director_to_epsilon, director_to_q, q_to_director
 
 
 @dataclass
@@ -147,6 +147,65 @@ class PillarCell(Imaging):
             raise ValueError(f"director must have shape {(self.nz,) + self.shape + (3,)}, got {d.shape}")
         return d
     
+        # --- relaxation ---------------------------------------------------------
+
+    def anchoring(self, wafer: str = "homeotropic"):
+        """Fixed voxels and their directors: the top layer (top anchoring), the bottom
+        layer (`wafer` anchoring: "homeotropic" or "planar" along `planar_angle`), and every
+        pillar voxel (homeotropic: along the pillar's surface normal — radial on the side,
+        z on the flat top)."""
+        nz = self.nz
+        ny, nx = self.shape
+        fixed = np.zeros((nz, ny, nx), bool)
+        d = np.zeros((nz, ny, nx, 3))
+        planar = np.array([np.cos(self.planar_angle), np.sin(self.planar_angle), 0.0])
+        zhat = np.array([0.0, 0.0, 1.0])
+        fixed[0] = True
+        d[0] = zhat if self.top == "homeotropic" else planar
+        fixed[-1] = True
+        d[-1] = zhat if wafer == "homeotropic" else planar
+        # pillars: side walls radial, the top face (its highest layer) along z
+        mask = self.pillar_mask()
+        dx, dy, r = self._pillar_coords()
+        rr = np.where(r > 0, r, 1.0)
+        radial = np.stack([dx / rr, dy / rr, np.zeros_like(r)], axis=-1)
+        radial[r == 0] = zhat
+        top_layer = np.zeros_like(mask)
+        if mask.any():
+            first = np.argmax(mask.any(axis=(1, 2)))   # highest layer that contains pillar
+            top_layer[first] = mask[first]
+        d[mask] = radial[mask]
+        d[top_layer] = zhat
+        fixed |= mask
+        return fixed, d
+
+    def relax(self, steps: int = 20_000, xi: Optional[float] = None, wafer: str = "homeotropic",
+              tol: float = 1e-7, chunk: int = 1000):
+        """Relaxes the director with a Landau–de Gennes Q-tensor model (one elastic constant)
+        from the current director as the starting guess, with strong anchoring at the top,
+        the wafer and the pillars. Stores the result in `self.director` and returns
+        a dict with the number of steps and the last change.
+
+        xi: elastic length in nm. The physical value (~10 nm) would need far smaller voxels
+            and far more steps; by default it is the largest grid spacing, which gives the
+            right director far from defects but cores that are too wide."""
+        hz, h = self.dz, self.pixelsize
+        xi = max(hz, h) if xi is None else xi
+        a, b, c = -1.0, 1.0, 4.0
+        s_eq = (b + np.sqrt(b * b - 24 * a * c)) / (4 * c)
+        fixed, d_fixed = self.anchoring(wafer)
+        d0 = self.director_field()
+        d0[fixed] = d_fixed[fixed]
+        q = np.ascontiguousarray(director_to_q(d0, s_eq))
+        done, change = 0, np.inf
+        while done < steps and change > tol:
+            n = min(chunk, steps - done)
+            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c)
+            done += n
+        director, order = q_to_director(q)
+        self.director = director
+        return {"steps": done, "change": change, "S_eq": s_eq, "S_min": float(order.min())}
+
     # --- optics -------------------------------------------------------------
 
     def epsilon(self, wavelength: float):

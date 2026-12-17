@@ -7,6 +7,7 @@ pub mod jones;
 pub mod material;
 pub mod modes;
 pub mod reflection;
+pub mod relax;
 pub mod smatrix;
 pub mod stack;
 
