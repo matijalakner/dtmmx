@@ -2,7 +2,7 @@
 //! and comes back up through the sample (single pass each way; reflections at the
 //! internal interfaces and at the top are neglected).
 
-use crate::diffraction::{fft2, fft_k, mean_epsilon, propagate_inhomogeneous_dir};
+use crate::diffraction::{fft2, fft_k, mean_epsilon, propagate_stack};
 use crate::modes::eigensystem;
 use crate::smatrix::SMatrix;
 use crate::stack::{inv2, Mat2};
@@ -94,22 +94,17 @@ pub fn reflect_sample(
     phi0: f64,
     betamax: f64,
 ) -> bool {
-    // down
-    for eps in layers {
-        if !propagate_inhomogeneous_dir(field, pixelsize, wavelength, eps, dz, beta0, phi0, true, betamax) {
-            return false;
-        }
+        let down: Vec<&Array2<Epsilon>> = layers.iter().collect();
+    let up: Vec<&Array2<Epsilon>> = layers.iter().rev().collect();
+    if !propagate_stack(field, pixelsize, wavelength, &down, dz, beta0, phi0, true, betamax) {
+        return false;
     }
-    // off the mirror, seen from the bottom layer's effective medium
     let Some(bottom) = layers.last() else { return false };
     if !reflect_at_mirror(field, pixelsize, wavelength, &mean_epsilon(bottom), mirror, betamax) {
         return false;
     }
-    // and back up, in reverse order
-    for eps in layers.iter().rev() {
-        if !propagate_inhomogeneous_dir(field, pixelsize, wavelength, eps, dz, beta0, phi0, false, betamax) {
-            return false;
-        }
+    if !propagate_stack(field, pixelsize, wavelength, &up, dz, beta0, phi0, false, betamax) {
+        return false;
     }
     true
 }

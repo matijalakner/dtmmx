@@ -327,9 +327,11 @@ fn propagate_director<'py>(
     let mut f = field.as_array().to_owned();
     let layers = director_layers_3d(&f, director, no, ne)?;
     let ok = py.detach(|| {
-        layers.iter().all(|eps| {
-            dtmmx_core::diffraction::propagate_inhomogeneous(&mut f, pixelsize, wavelength, eps, dz, beta, phi)
-        })
+        let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
+        dtmmx_core::diffraction::propagate_stack(
+            &mut f, pixelsize, wavelength, &refs, dz, beta, phi, true,
+            dtmmx_core::diffraction::DEFAULT_BETAMAX,
+        )
     });
     if !ok {
         return Err(PyValueError::new_err("a mode matrix could not be inverted"));
@@ -366,7 +368,9 @@ fn reflect_director<'py>(
     let layers = director_layers_3d(&f, director, no, ne)?;
     let mirror = Epsilon::isotropic_complex(n_mirror);
     let ok = py.detach(|| {
-        dtmmx_core::reflection::reflect_sample(&mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax)
+        dtmmx_core::reflection::reflect_sample(
+            &mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax,
+        )
     });
     if !ok {
         return Err(PyValueError::new_err("a mode matrix could not be inverted"));

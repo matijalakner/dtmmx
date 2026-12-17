@@ -96,55 +96,14 @@ pub fn propagate_vector_dir(
     forward: bool,
     betamax: f64,
 ) -> bool {
-    use rayon::prelude::*;
-    let kd_sign = if forward { 1.0 } else { -1.0 };
     let (_, ny, nx) = field.dim();
-    let k0 = 2.0 * PI / wavelength;
-    let kx = fft_k(nx, pixelsize);
-    let ky = fft_k(ny, pixelsize);
-
-    let mut ex = field.index_axis(Axis(0), 0).to_owned();
-    let mut ey = field.index_axis(Axis(0), 1).to_owned();
-    fft2(&mut ex, false);
-    fft2(&mut ey, false);
-
-    let rows: Vec<Option<Vec<[[C; 2]; 2]>>> = (0..ny)
-        .into_par_iter()
-        .map(|iy| {
-            (0..nx)
-                .map(|ix| {
-                    let beta = (kx[ix] * kx[ix] + ky[iy] * ky[iy]).sqrt() / k0;
-                    if beta >= betamax {
-                        return Some([[C::new(0.0, 0.0); 2]; 2]); // removed
-                    }
-                    let phi = ky[iy].atan2(kx[ix]);
-                    let (alpha, e) = modes_2x2(eps, beta, phi, forward);
-                    let e_inv = inv2(&e)?;
-                    Some(layer_jones(&alpha, &e, &e_inv, kd_sign * k0 * dz))
-                })
-                .collect()
-        })
-        .collect();
-    
-    // 3. apply them: (Ex, Ey) → J · (Ex, Ey) for every component
-    for (iy, row) in rows.into_iter().enumerate() {
-        let row = match row {
-            Some(r) => r,
-            None => return false,
-        };
-        for (ix, j) in row.into_iter().enumerate() {
-            let (a, b) = (ex[[iy, ix]], ey[[iy, ix]]);
-            ex[[iy, ix]] = j[0][0] * a + j[0][1] * b;
-            ey[[iy, ix]] = j[1][0] * a + j[1][1] * b;
+    match diffraction_grid(ny, nx, pixelsize, wavelength, eps, dz, forward, betamax) {
+        Some(grid) => {
+            apply_in_fourier_space(field, &grid);
+            true
         }
+        None => false,
     }
-
-    // 4. back to an image
-    fft2(&mut ex, true);
-    fft2(&mut ey, true);
-    field.index_axis_mut(Axis(0), 0).assign(&ex);
-    field.index_axis_mut(Axis(0), 1).assign(&ey);
-    true
 }
 
 /// Mean dielectric tensor of a layer: the "effective medium" used for the diffraction step.
@@ -199,50 +158,204 @@ pub fn propagate_inhomogeneous_dir(
     forward: bool,
     betamax: f64,
 ) -> bool {
-    use rayon::prelude::*;
-    let eff = mean_epsilon(eps);
-    let kd = 2.0 * PI / wavelength * dz * if forward { 1.0 } else { -1.0 };
-
-    // 1. diffraction in the effective medium, first half
-    if !propagate_vector_dir(field, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax) {
+        let eff = mean_epsilon(eps);
+    let (_, ny, nx) = field.dim();
+    // the two half steps are identical: compute their matrices once
+    let Some(half) = diffraction_grid(ny, nx, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax) else {
+        return false;
+    };
+    apply_in_fourier_space(field, &half);
+    if !local_correction(field, wavelength, eps, &eff, dz, beta0, phi0, forward) {
         return false;
     }
-    
-    // 2. local correction: J_pixel * J_eff-1, at the beam direction
-    let (a_eff, e_eff) = modes_2x2(&eff, beta0, phi0, forward);
-    let j_eff = match inv2(&e_eff) {
-        Some(ei) => layer_jones(&a_eff, &e_eff, &ei, kd),
-        None => return false,
+    apply_in_fourier_space(field, &half);
+    true
+}
+
+
+/// The 2x2 Jones matrix of every plane-wave component (row-major, ny*nx entries) for
+/// propagation through `dz` of a homogeneous medium. Depends only on the grid, the medium,
+/// the wavelength and dz - not on the field - so it can be computed once and reused.
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_grid(
+    ny: usize,
+    nx: usize,
+    pixelsize: f64,
+    wavelength: f64,
+    eps: &Epsilon,
+    dz: f64,
+    forward: bool,
+    betamax: f64,
+) -> Option<Vec<[[C; 2]; 2]>> {
+    use rayon::prelude::*;
+    let kd_sign = if forward { 1.0 } else { -1.0 };
+    let k0 = 2.0 * PI / wavelength;
+    let kx = fft_k(nx, pixelsize);
+    let ky = fft_k(ny, pixelsize);
+    (0..ny*nx)
+        .into_par_iter()
+        .map(|idx| {
+            let (iy, ix) = (idx / nx, idx % nx);
+            let beta = (kx[ix]*kx[ix] + ky[iy]*ky[iy]).sqrt() / k0;
+            if beta >= betamax {
+                return Some([[C::new(0.0, 0.0); 2]; 2]);
+            }
+            let phi = ky[iy].atan2(kx[ix]);
+            let (alpha, e) = modes_2x2(eps, beta, phi, forward);
+            let e_inv = inv2(&e)?;
+            Some(layer_jones(&alpha, &e, &e_inv, kd_sign * k0 * dz))
+        })
+        .collect()
+}
+
+/// FFT -> multiply every component by its matrix from `grid` -> inverse FFT.
+pub fn apply_in_fourier_space(field: &mut Array3<C>, grid: &[[[C; 2]; 2]]) {
+    // division into the Ex and Ey and then to FFT space
+    let mut ex = field.index_axis(Axis(0), 0).to_owned();
+    let mut ey = field.index_axis(Axis(0), 1).to_owned();
+    fft2(&mut ex, false);
+    fft2(&mut ey, false);
+    // every component by its matrix from `grid`
+    let (_, _, nx) = field.dim();
+    for ((iy, ix), a) in ex.indexed_iter_mut() {
+        let j = &grid[iy * nx + ix];
+        let a0 = *a;
+        let b = ey[[iy, ix]];
+        *a = j[0][0] * a0 + j[0][1] * b;
+        ey[[iy, ix]] = j[1][0] * a0 + j[1][1] * b;
+    }
+    // back from the FFT to real space (image)
+    fft2(&mut ex, true);
+    fft2(&mut ey, true);
+    field.index_axis_mut(Axis(0), 0).assign(&ex);
+    field.index_axis_mut(Axis(0), 1).assign(&ey);
+}
+
+/// Jones matrix of a layer at normal incidence, without solving the 4x4 eigenproblem.
+/// At beta = 0 the transverse field obeys E'' = −k0²·M·E with the 2x2 matrix
+///   M_ij = ε_ij − ε_iz·ε_zj/ε_zz   (i, j ∈ {x, y}),
+/// so the layer's Jones matrix is the matrix function exp(i·kd·√M), here evaluated in
+/// closed form (Sylvester's formula). The same matrix holds for upward propagation.
+pub fn normal_incidence_jones(eps: &Epsilon, kd: f64) -> [[C; 2]; 2] {
+    let e = &eps.t;
+    let (x, y, z) = (0, 1, 2);
+    let m = [
+        [e[x][x] - e[x][z] * e[z][x] / e[z][z], e[x][y] - e[x][z] * e[z][y] / e[z][z]],
+        [e[y][x] - e[y][z] * e[z][x] / e[z][z], e[y][y] - e[y][z] * e[z][y] / e[z][z]],
+    ];
+    let i = C::i();
+    let f = |l: C| (i * kd * l.sqrt()).exp(); // f(λ) = e^{i·kd·√λ}
+    // eigenvalues of M
+    let half_tr = (m[0][0] + m[1][1]) * 0.5;
+    let disc = ((m[0][0] - m[1][1]) * (m[0][0] - m[1][1]) * 0.25 + m[0][1] * m[1][0]).sqrt();
+    let (l1, l2) = (half_tr + disc, half_tr - disc);
+    let one = C::new(1.0, 0.0);
+    let id = [[one, C::new(0.0, 0.0)], [C::new(0.0, 0.0), one]];
+    if (l1 - l2).norm() > 1e-10 * l1.norm().max(1.0) {
+        // Sylvester: f(M) = [f(λ1)(M − λ2) − f(λ2)(M − λ1)] / (λ1 − λ2)
+        let (f1, f2) = (f(l1), f(l2));
+        let mut out = [[C::new(0.0, 0.0); 2]; 2];
+        for r in 0..2 {
+            for c in 0..2 {
+                out[r][c] = (f1 * (m[r][c] - l2 * id[r][c]) - f2 * (m[r][c] - l1 * id[r][c])) / (l1 - l2);
+            }
+        }
+        out
+    } else {
+        // (nearly) equal eigenvalues: f(M) = f(λ)·I + f'(λ)·(M − λ), f'(λ) = f(λ)·i·kd/(2√λ)
+        let l = half_tr;
+        let fl = f(l);
+        let dfl = fl * i * kd / (l.sqrt() * 2.0);
+        let mut out = [[C::new(0.0, 0.0); 2]; 2];
+        for r in 0..2 {
+            for c in 0..2 {
+                out[r][c] = fl * id[r][c] + dfl * (m[r][c] - l * id[r][c]);
+            }
+        }
+        out
+    }
+}
+
+/// Real-space step of the split-step method: every pixel gets J_pixel · J_eff⁻¹.
+#[allow(clippy::too_many_arguments)]
+pub fn local_correction(
+    field: &mut Array3<C>,
+    wavelength: f64,
+    eps: &Array2<Epsilon>,
+    eff: &Epsilon,
+    dz: f64,
+    beta0: f64,
+    phi0: f64,
+    forward: bool,
+) -> bool {
+    use rayon::prelude::*;
+    let kd = 2.0 * PI / wavelength * dz * if forward { 1.0 } else { -1.0 };
+    // Jones matrix of one medium at the beam direction; closed form at normal incidence
+    let jones = |e: &Epsilon| -> Option<[[C; 2]; 2]> {
+        if beta0 == 0.0 {
+            Some(normal_incidence_jones(e, kd.abs()))
+        } else {
+            let (a, m) = modes_2x2(e, beta0, phi0, forward);
+            Some(layer_jones(&a, &m, &inv2(&m)?, kd))
+        }
     };
-    let j_eff_inv = match inv2(&j_eff) {
-        Some(m) => m,
-        None => return false,
+    let Some(j_eff_inv) = jones(eff).and_then(|j| inv2(&j)) else {
+        return false;
     };
     let corrections: Vec<Option<[[C; 2]; 2]>> = eps
         .as_slice()
         .expect("eps must be contiguous")
         .par_iter()
-        .map(|e| {
-            let (a, m) = modes_2x2(e, beta0, phi0, forward);
-            let mi = inv2(&m)?;
-            Some(mul2(&layer_jones(&a, &m, &mi, kd), &j_eff_inv))
-        })
+        .map(|e| Some(mul2(&jones(e)?, &j_eff_inv)))
         .collect();
-    let (_, ny, nx) = field.dim();
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let c = match corrections[iy*nx + ix] {
-                Some(c) => c,
-                None => return false,
-            };
-            let (a, b) = (field[[0, iy, ix]], field[[1, iy, ix]]);
-            field[[0, iy, ix]] = c[0][0]*a + c[0][1]*b;
-            field[[1, iy, ix]] = c[1][0]*a + c[1][1]*b;
-        }
+    let (_, _, nx) = field.dim();
+    for (idx, c) in corrections.into_iter().enumerate() {
+        let Some(c) = c else { return false };
+        let (iy, ix) = (idx / nx, idx % nx);
+        let (a, b) = (field[[0, iy, ix]], field[[1, iy, ix]]);
+        field[[0, iy, ix]] = c[0][0] * a + c[0][1] * b;
+        field[[1, iy, ix]] = c[1][0] * a + c[1][1] * b;
     }
-    
-    // 3. diffraction in the effective medium, second half
-    propagate_vector_dir(field, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax)
+    true
+}
+
+/// Propagates through a stack of inhomogeneous layers (in the given order), reusing the
+/// diffraction matrices of the effective medium between layers that share it.
+#[allow(clippy::too_many_arguments)]
+pub fn propagate_stack(
+    field: &mut Array3<C>,
+    pixelsize: f64,
+    wavelength: f64,
+    layers: &[&Array2<Epsilon>],
+    dz: f64,
+    beta0: f64,
+    phi0: f64,
+    forward: bool,
+    betamax: f64,
+) -> bool {
+    let (_, ny, nx) = field.dim();
+    // cache: effective medium → its half-step diffraction matrices
+    let mut cache: Vec<(Epsilon, Vec<[[C; 2]; 2]>)> = Vec::new();
+    for eps in layers {
+        let eff = mean_epsilon(eps);
+        let pos = match cache.iter().position(|(e, _)| *e == eff) {
+            Some(p) => p,
+            None => {
+                let Some(grid) = diffraction_grid(ny, nx, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax) else {
+                    return false;
+                };
+                cache.push((eff, grid));
+                cache.len() - 1
+            }
+        };
+        let half = &cache[pos].1;
+        apply_in_fourier_space(field, half);
+        if !local_correction(field, wavelength, eps, &eff, dz, beta0, phi0, forward) {
+            return false;
+        }
+        apply_in_fourier_space(field, half);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -422,6 +535,7 @@ mod vector_tests {
     }
 }
 
+
 #[cfg(test)]
 mod inhomogeneous_tests {
     use super::*;
@@ -509,5 +623,33 @@ mod inhomogeneous_tests {
         let (e8, e16, e32) = (err(8), err(16), err(32));
         println!("errors: 8 steps {:.2e}, 16 steps {:.2e}, 32 steps {:.2e}", e8, e16, e32);
         assert!(e8 / e16 > 3.0 && e16 / e32 > 3.0);
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+    use crate::director::director_to_epsilon;
+
+    #[test]
+    fn normal_incidence_jones_matches_eigensystem() {
+        let (no, ne) = (C::new(1.5, 0.01), C::new(1.7, 0.0));
+        let kd = 2.0 * PI / 550.0 * 1234.0;
+        let cases = [
+            director_to_epsilon([0.3, 0.8, 0.5], no, ne), // tilted
+            director_to_epsilon([1.0, 0.0, 0.0], no, ne), // planar
+            director_to_epsilon([0.0, 0.0, 1.0], no, ne), // homeotropic: equal eigenvalues
+            Epsilon::isotropic(1.5),                      // isotropic: equal eigenvalues
+        ];
+        for eps in &cases {
+            let fast = normal_incidence_jones(eps, kd);
+            let (a, e) = modes_2x2(eps, 0.0, 0.0, true);
+            let slow = layer_jones(&a, &e, &inv2(&e).unwrap(), kd);
+            for r in 0..2 {
+                for c in 0..2 {
+                    assert!((fast[r][c] - slow[r][c]).norm() < 1e-10, "{:?} vs {:?}", fast, slow);
+                }
+            }
+        }
     }
 }
