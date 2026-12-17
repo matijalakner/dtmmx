@@ -4,10 +4,39 @@ use dtmmx_core::smatrix::stack_rt_many;
 use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
 use numpy::ndarray::{Array2, Array3, Axis};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadonlyArrayDyn};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
+
+/// Checks shapes and builds one Arrray2<Epsilon> per layer from a (nz, ny, nx 3, 3) tensor field.
+fn epsilon_layer_3d(
+    field: &numpy::ndarray::Array3<C>,
+    epsilon: PyReadonlyArrayDyn<'_, C>,
+) -> PyResult<Vec<Array2<Epsilon>>> {
+    let e = epsilon.as_array();
+    let (_, ny, nx) = field.dim();
+    let sh = e.shape();
+    if field.dim().0 != 2 || sh.len() != 5 || sh[3] != 3 || sh[4] != 3 || (sh[1], sh[2]) != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "need field (2, ny, nx) and epsilon (nz, ny, nx, 3, 3) with the same ny, nx; got {:?} and {:?}",
+            field.shape(), sh
+        )));
+    }
+    Ok((0..sh[0])
+        .map(|k| {
+            Array2::from_shape_fn((ny, nx), |(i, j)| {
+                let mut t = [[C::new(0.0, 0.0); 3]; 3];
+                for a in 0..3 {
+                    for b in 0..3 {
+                        t[a][b] = e[[k, i, j, a, b]];
+                    }
+                }
+                Epsilon { t }
+            })
+        })
+        .collect())
+}
 
 /// A dispersion model n(λ), wavelength in nm.
 #[pyclass(name = "Dispersion", frozen, from_py_object)]
@@ -404,6 +433,64 @@ fn director_layers_3d(
         .collect())
 }
 
+/// Like `propagate_director`, but with the dielectric tensor given in every voxel:
+/// epsilon has shape (nz, ny, nx, 3, 3), top layer first. This allows samples mode of
+/// several materials (e.g. a liquid crystal between solid pillars).
+#[pyfunction]
+#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, beta = 0.0, phi = 0.0, betamax = 0.9))]
+#[allow(clippy::too_many_arguments)]
+fn propagate_epsilon<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    epsilon: PyReadonlyArrayDyn<'py, C>,
+    dz: f64,
+    beta: f64,
+    phi: f64,
+    betamax: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let layers = epsilon_layer_3d(&f, epsilon)?;
+    let ok = py.detach(|| {
+        let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
+        dtmmx_core::diffraction::propagate_stack(&mut f, pixelsize, wavelength, &refs, dz, beta, phi, true, betamax)
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
+/// Like `reflect_director`, but with the dielectric tensor given in every voxel
+/// (nz, ny, nx, 3, 3), top layer first; the mirror is under the bottom layer.
+#[pyfunction]
+#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, n_mirror, beta = 0.0, phi = 0.0, betamax = 0.9))]
+#[allow(clippy::too_many_arguments)]
+fn reflect_epsilon<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    epsilon: PyReadonlyArrayDyn<'py, C>,
+    dz: f64,
+    n_mirror: C,
+    beta: f64,
+    phi: f64,
+    betamax: f64,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let layers = epsilon_layer_3d(&f, epsilon)?;
+    let mirror = Epsilon::isotropic_complex(n_mirror);
+    let ok = py.detach(|| {
+        dtmmx_core::reflection::reflect_sample(&mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax)
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -416,6 +503,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate_vector, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_director, m)?)?;
     m.add_function(wrap_pyfunction!(reflect_director, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_epsilon, m)?)?;
+    m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

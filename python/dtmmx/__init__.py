@@ -16,11 +16,22 @@ from ._core import (
     stack_rt,
     stack_rt_d,
     stack_rt_director,
+    reflect_epsilon, 
+    propagate_epsilon,
 )
-from .sample import Sample, homeotropic, planar, twisted
+from .sample import (
+    Sample,
+    homeotropic, 
+    planar, 
+    twisted,
+    director_to_epsilon,
+)
+from .pillar import PillarCell
 
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
     "propagate_director", "propagate_scalar", "propagate_vector", "reflect_director",
-    "spectrum_to_rgb", "stack_rt", "stack_rt_d", "stack_rt_director", "twisted",
+    "spectrum_to_rgb", "stack_rt", "stack_rt_d", "stack_rt_director", "twisted", 
+    "reflect_epsilon", "propagate_epsilon", "director_to_epsilon", 
+    "PillarCell",
 ]

@@ -48,12 +48,54 @@ def twisted(shape, twist=np.pi / 2, angle=0.0):
     d[..., 1] = np.sin(phi)[:, None, None]
     return d
 
+def director_to_epsilon(director, no, ne):
+    """Dielectric tensor field (..., 3, 3) from a director field (..., 3) (normalized here):
+    eps = no²·I + (ne² − no²)·n⊗n. A zero director gives the isotropic average."""
+    n = np.asarray(director, dtype=float)
+    length = np.linalg.norm(n, axis=-1, keepdims=True)
+    u = np.divide(n, length, out=np.zeros_like(n), where=length > 0)
+    no2, ne2 = complex(no) ** 2, complex(ne) ** 2
+    eps = no2 * np.eye(3) + (ne2 - no2) * u[..., :, None] * u[..., None, :]
+    zero = length[..., 0] == 0
+    eps[zero] = (2 * no2 + ne2) / 3 * np.eye(3)
+    return eps
+
+# -----------------------------------------------------------------------------
+#   the image
+# -----------------------------------------------------------------------------
+class Imaging:
+    """Microscope images for any sample that provides `shape` (ny, nx) and
+    `output(field, wavelength)`."""
+
+    def plane_wave(self, polarizer: float = 0.0):
+        """Uniform illumination, linearly polarized at angle `polarizer` to x."""
+        ny, nx = self.shape
+        field = np.zeros((2, ny, nx), complex)
+        field[0] = np.cos(polarizer)
+        field[1] = np.sin(polarizer)
+        return field
+
+    def intensity(self, wavelength: float, polarizer: float = 0.0, analyzer: float = np.pi / 2):
+        """Image (ny, nx) at one wavelength, between a polarizer and an analyzer (angles to x)."""
+        out = self.output(self.plane_wave(polarizer), wavelength)
+        a = np.array([np.cos(analyzer), np.sin(analyzer)])
+        return abs(a[0] * out[0] + a[1] * out[1]) ** 2   
+
+    def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2):
+        """Colour image (ny, nx, 3), sRGB, under D65 light, between polarizer and analyzer."""
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        ny, nx = self.shape
+        spectra = np.empty((ny * nx, len(wavelengths)))
+        for k, wl in enumerate(wavelengths):
+            spectra[:, k] = self.intensity(wl, polarizer, analyzer).ravel()
+        return _core.spectrum_to_rgb(wavelengths, spectra).reshape(ny, nx, 3)
+
 # ---------------------------------------------------------------------------
-# the sample
+#   the sample
 # ---------------------------------------------------------------------------
 
 @dataclass
-class Sample:
+class Sample(Imaging):
     """A liquid-crystal layer, optionally on a mirror.
 
     director:   (nz, ny, nx, 3) array, top layer first
@@ -89,14 +131,6 @@ class Sample:
         """Thickness of one layer."""
         return self.thickness / self.director.shape[0]
 
-    def plane_wave(self, polarizer: float = 0.0):
-        """Uniform illumination, linearly polarized at angle `polarizer` to x."""
-        ny, nx = self.shape
-        field = np.zeros((2, ny, nx), complex)
-        field[0] = np.cos(polarizer)
-        field[1] = np.sin(polarizer)
-        return field
-
     def output(self, field, wavelength: float, beta: float = 0.0, phi: float = 0.0):
         """The field after the sample: reflected if there is a mirror, transmitted otherwise."""
         no, ne = _at(self.no, wavelength), _at(self.ne, wavelength)
@@ -107,18 +141,3 @@ class Sample:
         return _core.reflect_director(field, self.pixelsize, wavelength, self.director,
                                       no, ne, self.dz, _at(self.mirror, wavelength),
                                       beta, phi, self.betamax)
-
-    def intensity(self, wavelength: float, polarizer: float = 0.0, analyzer: float = np.pi / 2):
-        """Image (ny, nx) at one wavelength, between a polarizer and an analyzer (angles to x)."""
-        out = self.output(self.plane_wave(polarizer), wavelength)
-        a = np.array([np.cos(analyzer), np.sin(analyzer)])
-        return abs(a[0] * out[0] + a[1] * out[1]) ** 2
-
-    def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2):
-        """Colour image (ny, nx, 3), sRGB, under D65 light, between polarizer and analyzer."""
-        wavelengths = np.asarray(wavelengths, dtype=float)
-        ny, nx = self.shape
-        spectra = np.empty((ny * nx, len(wavelengths)))
-        for k, wl in enumerate(wavelengths):
-            spectra[:, k] = self.intensity(wl, polarizer, analyzer).ravel()
-        return _core.spectrum_to_rgb(wavelengths, spectra).reshape(ny, nx, 3)
