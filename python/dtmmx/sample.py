@@ -122,6 +122,11 @@ class Imaging:
             spectra[:, k] = self.intensity(wl, polarizer, analyzer).ravel()
         return _core.spectrum_to_rgb(wavelengths, spectra).reshape(ny, nx, 3)
 
+    def leave(self, field, wavelength: float):
+        """What leaves the sample towards the detector: plane waves with beta >= `betamax`
+        (vacuum units, sin of the angle in air) cannot get out into the air."""
+        from .microscope import objective
+        return objective(field, self.pixelsize, wavelength, na=self.betamax)
 # ---------------------------------------------------------------------------
 #   the sample
 # ---------------------------------------------------------------------------
@@ -145,6 +150,7 @@ class Sample(Imaging):
     ne: Index = 1.6
     mirror: Optional[Index] = None
     betamax: float = 0.9
+    betamax_inside: float = 0.9
 
     def __post_init__(self):
         self.director = np.ascontiguousarray(self.director, dtype=float)
@@ -168,8 +174,10 @@ class Sample(Imaging):
         no, ne = _at(self.no, wavelength), _at(self.ne, wavelength)
         field = np.ascontiguousarray(field, dtype=complex)
         if self.mirror is None:
-            return _core.propagate_director(field, self.pixelsize, wavelength, self.director,
-                                            no, ne, self.dz, beta, phi)
-        return _core.reflect_director(field, self.pixelsize, wavelength, self.director,
-                                      no, ne, self.dz, _at(self.mirror, wavelength),
-                                      beta, phi, self.betamax)
+            out = _core.propagate_director(field, self.pixelsize, wavelength, self.director,
+                                           no, ne, self.dz, beta, phi, self.betamax_inside)
+        else:
+            out = _core.reflect_director(field, self.pixelsize, wavelength, self.director,
+                                         no, ne, self.dz, _at(self.mirror, wavelength),
+                                         beta, phi, self.betamax_inside)
+        return self.leave(out, wavelength)

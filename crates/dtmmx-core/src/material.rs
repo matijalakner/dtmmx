@@ -75,8 +75,29 @@ impl Epsilon {
         }
         Self { t } 
     }
-}
 
+    /// The smallest refractive index of the (real part of the) tensor: square root of its smallest
+    /// eigenvalue, by the closed-form solution for symmetric 3x3 matrices.
+    pub fn lowest_index(&self) -> f64 {
+        let a = |i: usize, j: usize| 0.5 * (self.t[i][j].re + self.t[j][i].re);
+        let off = a(0, 1).powi(2) + a(0, 2).powi(2) + a(1, 2).powi(2);
+        let lowest = if off == 0.0 {
+            a(0, 0).min(a(1, 1)).min(a(2, 2))
+        } else {
+            let q = (a(0, 0) + a(1, 1) + a(2, 2)) / 3.0;
+            let p = (((a(0, 0) - q).powi(2) + (a(1, 1) - q).powi(2) + (a(2, 2) - q).powi(2)
+                + 2.0 * off) / 6.0).sqrt();
+            // B = (A − qI)/p has eigenvalues 2cos(φ + 2πk/3), with cos 3φ = det(B)/2
+            let b = |i: usize, j: usize| (a(i, j) - if i == j { q } else { 0.0 }) / p;
+            let det = b(0, 0) * (b(1, 1) * b(2, 2) - b(1, 2) * b(2, 1))
+                - b(0, 1) * (b(1, 0) * b(2, 2) - b(1, 2) * b(2, 0))
+                + b(0, 2) * (b(1, 0) * b(2, 1) - b(1, 1) * b(2, 0));
+            let phi = (det / 2.0).clamp(-1.0, 1.0).acos() / 3.0;
+            q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI / 3.0).cos()
+        };
+        lowest.max(0.0).sqrt()
+    }
+}
 
 #[test]
 fn isotropic_normal_incidence() {
@@ -120,4 +141,22 @@ fn uniaxial_along_x_normal_incidence() {
     let d = berreman(&eps, 0.0, 0.0);
     assert!((d[1][0] - ne2).norm() < 1e-14);   // x-polarized: kz² = ne²
     assert!((d[3][2] + no2).norm() < 1e-14);   // y-polarized: kz² = no²
+}
+
+#[cfg(test)]
+mod lowest_index_tests {
+    use super::*;
+
+    #[test]
+    fn lowest_index_of_rotated_tensors() {
+        let c = |x: f64| C::new(x * x, 0.0);
+        for &(psi, theta, phi) in &[(0.0, 0.0, 0.0), (0.2, 0.3, 1.1), (0.0, 1.2, -0.4), (0.5, 1.5707963, 0.7)] {
+            let e = Epsilon::from_principal([c(1.5), c(1.5), c(1.7)], psi, theta, phi);
+            // two equal eigenvalues: acos near ±1 costs precision, ~1e-9 is all we get
+            assert!((e.lowest_index() - 1.5).abs() < 1e-8, "{}", e.lowest_index());
+        }
+        let b = Epsilon::from_principal([c(1.6), c(1.4), c(1.9)], 0.7, 0.2, 0.5);
+        assert!((b.lowest_index() - 1.4).abs() < 1e-8);
+        assert_eq!(Epsilon::isotropic(1.5).lowest_index(), 1.5);
+    }
 }

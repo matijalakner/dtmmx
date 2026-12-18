@@ -338,9 +338,11 @@ fn propagate_vector<'py>(
 /// director:  array (nz, ny, nx, 3), layer by layer from the input side, each `dz` thick
 /// no, ne:    ordinary and extraordinary refractive indices
 /// beta, phi: direction of the incoming beam (0, 0 = normal incidence)
+/// betamax:   inside the sample, plane waves with beta >= betamax · n_low are removed
+///            (n_low: lowest index of the medium; default 0.9)
 /// Returns the field after the sample.
 #[pyfunction]
-#[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, beta = 0.0, phi = 0.0))]
+#[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, beta = 0.0, phi = 0.0, betamax = 0.9))]
 #[allow(clippy::too_many_arguments)]
 fn propagate_director<'py>(
     py: Python<'py>,
@@ -353,6 +355,7 @@ fn propagate_director<'py>(
     dz: f64,
     beta: f64,
     phi: f64,
+    betamax: f64,
 ) -> PyResult<Bound<'py, PyArray3<C>>> {
     let mut f = field.as_array().to_owned();
     let layers = director_layers_3d(&f, director, no, ne)?;
@@ -360,7 +363,7 @@ fn propagate_director<'py>(
         let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
         dtmmx_core::diffraction::propagate_stack(
             &mut f, pixelsize, wavelength, &refs, dz, beta, phi, true,
-            dtmmx_core::diffraction::DEFAULT_BETAMAX,
+            betamax,
         )
     });
     if !ok {

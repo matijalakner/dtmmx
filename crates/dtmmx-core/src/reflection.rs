@@ -49,6 +49,7 @@ pub fn reflect_at_mirror(
     let (kx, ky) = (fft_k(nx, pixelsize), fft_k(ny, pixelsize));
     let mut ex = field.index_axis(Axis(0), 0).to_owned();
     let mut ey = field.index_axis(Axis(0), 1).to_owned();
+    let cutoff = betamax * medium.lowest_index();
     fft2(&mut ex, false);
     fft2(&mut ey, false);
     let rows: Vec<Option<Vec<Mat2>>> = (0..ny)
@@ -57,7 +58,7 @@ pub fn reflect_at_mirror(
             (0..nx)
                 .map(|ix| {
                     let beta = (kx[ix] * kx[ix] + ky[iy] * ky[iy]).sqrt() / k0;
-                    if beta >= betamax {
+                    if beta >= cutoff {
                         return Some([[ZERO; 2]; 2]); // removed, as in the propagation
                     }
                     mirror_jones(medium, mirror, beta, ky[iy].atan2(kx[ix]))

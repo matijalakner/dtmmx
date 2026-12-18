@@ -59,23 +59,29 @@ def test_smooth_polarization_grating():
         assert eff[m] == pytest.approx(ref.get(m, 0.0), abs=1e-3), m
 
 
-def test_sharp_stripes_need_betamax_above_one():
-    # orders with 1 < beta < n propagate inside the sample; cutting them at 0.9 (vacuum)
-    # loses light that couples back into the low orders
+def test_sharp_stripes_keep_the_waves_that_travel_inside():
+    # orders with 1 < beta < n travel inside the sample and couple back into the low
+    # orders; the cutoff relative to the medium (0.9·n_low) keeps them
     ref = stripes_reference(1.5)
     d, mask = stripes(1.5)
-    good = efficiencies(propagate(d, mask, 1.5, betamax=1.4), 4)
+    eff = efficiencies(propagate(d, mask, 1.5), 4)
     for m in range(-3, 4):
-        assert good[m] == pytest.approx(ref.get(m, 0.0), abs=3e-3), m
+        assert eff[m] == pytest.approx(ref.get(m, 0.0), abs=3e-3), m
+
+
+def test_a_vacuum_cutoff_inside_the_sample_is_wrong():
+    # what dtmmx did before Lesson 28 (and dtmm does): beta < 0.9 in vacuum units.
+    # n_low of the mixed layer is about 1.42, so betamax = 0.9/1.42 reproduces it
+    ref = stripes_reference(1.33)
+    d, mask = stripes(1.33)
+    vacuum_cut = efficiencies(propagate(d, mask, 1.33, betamax=0.9 / 1.42), 4)
+    assert abs(vacuum_cut[0] - ref[0]) > 0.1
 
 
 def test_high_contrast_stripes_are_the_limit_of_the_method():
-    # 1.33 host next to 1.5/1.65 LC with sharp edges: beam propagation is a few % off,
-    # and betamax = 0.9 makes it much worse. This documents the limit, so a future
-    # improvement shows up as a failing (too strict) bound here.
+    # 1.33 host next to 1.5/1.65 LC with sharp edges: beam propagation stays a few % off.
+    # This documents the limit, so a future improvement shows up here.
     ref = stripes_reference(1.33)
     d, mask = stripes(1.33)
-    cut = efficiencies(propagate(d, mask, 1.33, betamax=0.9), 4)
-    wide = efficiencies(propagate(d, mask, 1.33, betamax=1.4), 4)
-    assert abs(cut[0] - ref[0]) > 0.1
-    assert abs(wide[0] - ref[0]) < 0.04
+    eff = efficiencies(propagate(d, mask, 1.33), 4)
+    assert abs(eff[0] - ref[0]) < 0.04

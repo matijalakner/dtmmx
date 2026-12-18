@@ -58,7 +58,7 @@ class PillarCell(Imaging):
     planar_angle: float = 0.0
     director: Optional[object] = None
     betamax: float = 0.9
-    betamax: float = 0.9
+    betamax_inside: float = 0.9
     frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
     anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
     _grid: dict = field(default_factory=dict, init=False, repr=False)
@@ -252,7 +252,10 @@ class PillarCell(Imaging):
         field = np.ascontiguousarray(field, dtype=complex)
         eps = self.epsilon(wavelength)
         if self.mirror is None:
-            return _core.propagate_epsilon(field, self.pixelsize, wavelength, eps, self.dz,
-                                           beta, phi, self.betamax)
-        return _core.reflect_epsilon(field, self.pixelsize, wavelength, eps, self.dz, _at(self.mirror, wavelength), beta, phi, self.betamax)
- 
+            out = _core.propagate_epsilon(field, self.pixelsize, wavelength, eps, self.dz,
+                                          beta, phi, self.betamax_inside)
+        else:
+            out = _core.reflect_epsilon(field, self.pixelsize, wavelength, eps, self.dz,
+                                        _at(self.mirror, wavelength), beta, phi,
+                                        self.betamax_inside)
+        return self.leave(out, wavelength)

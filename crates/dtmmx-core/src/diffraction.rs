@@ -7,9 +7,10 @@ use crate::stack::inv2;
 use crate::{Epsilon, C, ZERO};
 use ndarray::{Array2, Array3, Axis};
 
-/// Default largest beta (= sin of the angle in vacuum) of the plane waves that are kept.
-/// Components beyond it are removed: they are evanescent or nearly grazing, contribute
-/// nothing a microscope objective collects, and at beta = n their modes are degenerate.
+/// Plane waves with β ≥ betamax · n_low are removed, where n_low is the lowest refractive
+/// index of the medium they travel in (see `Epsilon::lowest_index`). Relative to the medium,
+/// because inside a sample (n ≈ 1.5) waves with 1 < β < n still travel and carry light;
+/// what reaches a detector in air (β < 1 or the objective's NA) is decided at the output.
 pub const DEFAULT_BETAMAX: f64 = 0.9;
 
 /// Helpers
@@ -192,12 +193,13 @@ pub fn diffraction_grid(
     let k0 = 2.0 * PI / wavelength;
     let kx = fft_k(nx, pixelsize);
     let ky = fft_k(ny, pixelsize);
+    let cutoff = betamax * eps.lowest_index();
     (0..ny*nx)
         .into_par_iter()
         .map(|idx| {
             let (iy, ix) = (idx / nx, idx % nx);
             let beta = (kx[ix]*kx[ix] + ky[iy]*ky[iy]).sqrt() / k0;
-            if beta >= betamax {
+            if beta >= cutoff {
                 return Some([[C::new(0.0, 0.0); 2]; 2]);
             }
             let phi = ky[iy].atan2(kx[ix]);
