@@ -94,75 +94,153 @@ fn project(g: &[[f64; 3]; 3]) -> [f64; 5] {
     [d(0, 0), d(0, 1), d(0, 2), d(1, 1), d(1, 2)]
 }
 
-/// Centred-diffrence neighbours along x, y, z (tensor index order):
-/// periodic in x and y, one-sided at the z walls.
-/// Returns (index+, index-, 1/distance).
-fn neighbours(k: usize, i: usize, j: usize, dims: (usize, usize, usize), h: [f64; 3]) -> [([usize; 3], [usize; 3], f64); 3] {
-    let (nz, ny, nx) = dims;
-    let [hz, hy, hx] = h;
-    let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
-    let inv_z = if kp == km { 0.0 } else { 1.0 / ((kp - km) as f64 * hz) };
-    [
-        ([k, i, (j + 1) % nx], [k, i, (j + nx - 1) % nx], if nx > 1 { 0.5 / hx } else { 0.0 }),
-        ([k, (i + 1) % ny, j], [k, (i + ny - 1) % ny, j], if ny > 1 { 0.5 / hy } else { 0.0 }),
-        ([kp, i, j], [km, i, j], inv_z),
-    ]
-} 
-
-/// g[l][a][b] = ∂_l Q_ab at one voxel (l = x, y, z).
-fn gradient(q: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
+/// The L2 and L3 terms on the grid's *cells* (the boxes between 8 neighbouring voxels).
+/// In each cell, Q and ∇Q come from its 8 corners (Q: the average; ∂xQ: the average of the
+/// 4 differences along x, ...), so the cell energy f23·V is a function of the 8 corners.
+/// Returns, per cell:
+///   [0..9)   F_ab = ∂f/∂Q_ab = L3/2·∂aQcd·∂bQcd
+///   [9..36)  Π_kab = ∂f/∂(∂kQab) = L2·δkb·∂mQam + L3·Qkl·∂lQab, at 9 + k·9 + a·3 + b
+/// Cells wrap around in x and y; in z there are nz − 1 of them (none outside the walls).
+fn cell_terms(q: &Array4<f64>, p: &QParams) -> Array4<f64> {
     let (nz, ny, nx, _) = q.dim();
-    let mut g = [[[0.0; 3]; 3]; 3];
-    for (l, (p, m, w)) in neighbours(k, i, j, (nz, ny, nx), h).into_iter().enumerate() {
-        let qp = full(q.slice(ndarray::s![p[0], p[1], p[2], ..]).as_slice().unwrap());
-        let qm = full(q.slice(ndarray::s![m[0], m[1], m[2], ..]).as_slice().unwrap());
-        for a in 0..3 {
-            for b in 0..3 {
-                g[l][a][b] = (qp[a][b] - qm[a][b]) * w;
+    let [hz, hy, hx] = p.h;
+    let (l2, l3) = (p.l2 * p.xi*p.xi, p.l3 * p.xi*p.xi);
+    let mut out = Array4::zeros((nz - 1, ny, nx, 36));
+    Zip::indexed(out.lanes_mut(Axis(3))).par_for_each(|(k, i, j), mut o| {
+        let corner = |dz: usize, dy: usize, dx: usize| {
+            full(q.slice(ndarray::s![k + dz, (i + dy) % ny, (j + dx) % nx, ..]).as_slice().unwrap())
+        };
+        let mut m = [[0.0; 3]; 3];
+        let mut g = [[[0.0; 3]; 3]; 3];
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let c = corner(dz, dy, dx);
+                    let sign = [dx as f64 * 2.0 - 1.0, dy as f64 * 2.0 - 1.0, dz as f64 * 2.0 - 1.0];
+                    let inv_h = [1.0 / hx, 1.0 / hy, 1.0 / hz];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            m[a][b] += c[a][b] / 8.0;
+                            for l in 0..3 {
+                                g[l][a][b] += sign[l] * c[a][b] * inv_h[l] / 4.0;
+                            }
+                        }
+                    }
+                }
             }
         }
-    }
-    g
-}
-
-/// Π_kab = L2·δ_kb·(∂mQam) + L3·Qkl·∂lQab at every voxel, flattened as [k*9 + a*3 + b].
-fn flux(q: &Array4<f64>, p: &QParams) -> Array4<f64> {
-    let (nz, ny, nx, _) = q.dim();
-    let (l2, l3) = (p.l2 * p.xi*p.xi, p.l3 * p.xi*p.xi);
-    let mut pi = Array4::zeros((nz, ny, nx, 27));
-    Zip::indexed(pi.lanes_mut(Axis(3))).par_for_each(|(k, i, j), mut out| {
-        let g = gradient(q, k, i, j, p.h);
-        let m = full(q.slice(ndarray::s![k, i, j, ..]).as_slice().unwrap());
         let v: [f64; 3] = std::array::from_fn(|a| (0..3).map(|c| g[c][a][c]).sum());
-        for kk in 0..3 {
-            for a in 0..3 {
-                for b in 0..3 {
+        for a in 0..3 {
+            for b in 0..3 {
+                let mut f = 0.0;
+                for c in 0..3 {
+                    for d in 0..3 {
+                        f += g[a][c][d] * g[b][c][d];
+                    }
+                }
+                o[a * 3 + b] = 0.5 * l3 * f;
+                for kk in 0..3 {
                     let mut x = if kk == b { l2 * v[a] } else { 0.0 };
                     x += l3 * (0..3).map(|l| m[kk][l] * g[l][a][b]).sum::<f64>();
-                    out[kk * 9 + a * 3 + b] = x;
+                    o[9 + kk * 9 + a * 3 + b] = x;
                 }
             }
         }
     });
-    pi
+    out
+}
+
+/// −(1/V)·∂E23/∂Q at voxel (k, i, j), gathered from the (up to 8) cells it is a corner of,
+/// as a full matrix (not yet symmetric traceless). V is the voxel's share of cell volume:
+/// a whole voxel inside, half a voxel on a z wall.
+fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[f64; 3]; 3] {
+    let (ncz, ny, nx, _) = cells.dim();
+    let [hz, hy, hx] = h;
+    let inv_h = [1.0 / hx, 1.0 / hy, 1.0 / hz];
+    let mut t = [[0.0; 3]; 3];
+    let mut share = 0.0;
+    for dz in 0..2 {
+        // the cell below (dz = 0) or above (dz = 1) us in z; none outside the walls
+        if (dz == 0 && k == 0) || (dz == 1 && k == ncz) {
+            continue;
+        }
+        let ck = if dz == 0 { k - 1 } else { k };
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let ci = if dy == 0 { (i + ny - 1) % ny } else { i };
+                let cj = if dx == 0 { (j + nx - 1) % nx } else { j };
+                // in a cell below us we are its high corner (+), above us its low one (−)
+                let sign = [
+                    if dx == 0 { 1.0 } else { -1.0 },
+                    if dy == 0 { 1.0 } else { -1.0 },
+                    if dz == 0 { 1.0 } else { -1.0 },
+                ];
+                let c = cells.slice(ndarray::s![ck, ci, cj, ..]);
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let mut d = c[a * 3 + b] / 8.0;           // ∂(cell Q)/∂(our Q) = 1/8
+                        for l in 0..3 {                            // ∂(cell ∂lQ)/∂(our Q) = ±1/(4h)
+                            d += c[9 + l * 9 + a * 3 + b] * sign[l] * inv_h[l] / 4.0;
+                        }
+                        t[a][b] -= d;
+                    }
+                }
+                share += 1.0 / 8.0;
+            }
+        }
+    }
+    for row in t.iter_mut() {
+        for x in row.iter_mut() {
+            *x /= share;
+        }
+    }
+    t
+}
+
+/// Weak anchoring: every voxel with rate > 0 is pulled towards its preferred tensor,
+/// with the extra force -rate * (Q - Q_0).
+///
+/// A surface energy W_Q/2·tr(Q − Q0)² per area on a wall voxel, which owns half a voxel
+/// (thickness h/2), gives rate = W_Q/(h/2). With L1 = ξ², b = ξ²/W_Q, so
+/// rate = 2ξ²/(b·h): b → 0 is strong anchoring, b → ∞ no anchoring.
+pub struct Anchoring {
+    /// preferred Q (nz, ny, nx, 5)
+    pub q0: Array4<f64>,
+    /// pull rate (nz, ny, nx); 0 = not anchored
+    pub rate: Array3<f64>,
+}
+
+impl Anchoring {
+    /// Largest stable time step with this anchoring added to `p`.
+    pub fn max_dt(&self, p: &QParams) -> f64 {
+        let largest_rate = self.rate.iter().cloned().fold(0.0, f64::max);
+        let d = 0.9 / p.max_dt();
+        0.9 / (d + largest_rate)
+    }
 }
 
 /// Relaxes `q` (shape (nz, ny, nx, 5)) for `steps` explicit time steps of size `dt`.
 /// Voxels where `fixed` is true keep their value (anchoring, solid objects).
 /// Periodic in x and y; in z the first and last layers must be fixed (the cell walls).
 /// Returns the largest change of any component in the last step (a convergence measure).
-pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, steps: usize) -> f64 {
+pub fn relax_anchored(
+    q: &mut Array4<f64>,
+    fixed: &Array3<bool>,
+    anchoring: Option<&Anchoring>, 
+    p: &QParams, 
+    dt: f64, 
+    steps: usize
+) -> f64 {
     let (nz, ny, nx, _) = q.dim();
     let [hz, hy, hx] = p.h;
     let (wz, wy, wx) = (p.xi * p.xi / (hz * hz), p.xi * p.xi / (hy * hy), p.xi * p.xi / (hx * hx));
     let mut next = q.clone();
     let mut change = 0.0;
     let three = p.l2 != 0.0 || p.l3 != 0.0;
-    let l3 = p.l3 * p.xi * p.xi;
     for _ in 0..steps {
         {
             let cur = &*q;
-            let pi = if three { flux(cur, p) } else { Array4::zeros((1, 1, 1, 27)) };
+            let cells = if three { cell_terms(cur, p) } else { Array4::zeros((1, 1, 1, 36)) };
             Zip::indexed(next.lanes_mut(Axis(3))).par_for_each(|(k, i, j), mut out| {
                 if fixed[[k, i, j]] { return; }
                 let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
@@ -171,40 +249,25 @@ pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, st
                 let here = cur.slice(ndarray::s![k, i, j, ..]);
                 let mut force = bulk_force(here.as_slice().unwrap(), p);
                 if three {
-                    let g = gradient(cur, k, i, j, p.h);
-                    let mut t = [[0.0; 3]; 3];
-                    // ∂k Π_kab: centred difference of the flux
-                    for (kk, (pp, mm, w)) in neighbours(k, i, j, (nz, ny, nx), p.h).into_iter().enumerate() {
-                        for a in 0..3 {
-                            for b in 0..3 {
-                                let c = kk * 9 + a * 3 + b;
-                                t[a][b] += (pi[[pp[0], pp[1], pp[2], c]] - pi[[mm[0], mm[1], mm[2], c]]) * w;
-                            }
-                        }
-                    }
-                    for a in 0..3 {
-                        for b in 0..3 {
-                            let mut dfdq = 0.0;       
-                            for c in 0..3 {
-                                for d in 0..3 {
-                                    dfdq += g[a][c][d] * g[b][c][d];
-                                }
-                            }
-                            t[a][b] -= 0.5 * l3 * dfdq;
-                        }
-                    }
-                    
+                    let t = cell_force(&cells, k, i, j, p.h);
                     let e = project(&t);
                     for c in 0..5 {
                         force[c] += e[c];
                     }
                 }
+                let wall_z = if k == 0 || k == nz - 1 { 2.0 } else { 1.0 };
                 for c in 0..5 {
                     let q0 = cur[[k, i, j, c]];
-                    let lap = wz * (cur[[kp, i, j, c]] + cur[[km, i, j, c]] - 2.0 * q0)
+                    let lap = wall_z * wz * (cur[[kp, i, j, c]] + cur[[km, i, j, c]] - 2.0 * q0)
                             + wy * (cur[[k, ip, j, c]] + cur[[k, im, j, c]] - 2.0 * q0)
                             + wx * (cur[[k, i, jp, c]] + cur[[k, i, jm, c]] - 2.0 * q0);
-                    out[c] = q0 + dt* (lap + force[c]);
+                    let pull = match anchoring {
+                        Some(an) if an.rate[[k, i, j]] > 0.0 => {
+                            -an.rate[[k, i, j]] * (q0 - an.q0[[k, i, j, c]])
+                        },
+                        _ => 0.0,
+                    };
+                    out[c] = q0 + dt* (lap + force[c] + pull);
                 }
             });
         }
@@ -212,6 +275,11 @@ pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, st
         std::mem::swap(q, &mut next);
     }
     change
+}
+
+/// Wrapper for the previous version of relax and added the anchoring to the system.
+pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, steps:usize) -> f64 {
+    relax_anchored(q, fixed, None, p, dt, steps)
 }
 
 #[cfg(test)]
@@ -368,5 +436,48 @@ mod tests {
             off_linear = off_linear.max((theta - total * z).abs());
         }
         assert!(off_linear > 0.05, "profile is (almost) linear: {}", off_linear);
+    }
+
+    /// One-constant twist cell: bottom (last layer) strongly along x, top (layer 0) weakly
+    /// anchored at φ0 with extrapolation length b. Returns the top twist angle.
+    fn weak_twist(b: f64, phi0: f64, nz: usize) -> f64 {
+        let p = params(1.0);
+        let s = p.s_eq();
+        let (mut q, mut fixed) = cell(nz, [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], &p);
+        let mut an = Anchoring { q0: Array4::zeros(q.raw_dim()), rate: Array3::zeros(fixed.raw_dim()) };
+        let target = q_of([phi0.cos(), phi0.sin(), 0.0], s);
+        for i in 0..2 {
+            for j in 0..2 {
+                fixed[[0, i, j]] = false;
+                an.rate[[0, i, j]] = 2.0 * p.xi * p.xi / (b * p.h[0]);
+                for c in 0..5 {
+                    an.q0[[0, i, j, c]] = target[c];
+                }
+            }
+        }
+        let dt = an.max_dt(&p);
+        let change = relax_anchored(&mut q, &fixed, Some(&an), &p, dt, 40_000);
+        assert!(change < 1e-9, "not converged: {}", change);
+        let (xx, xy, yy) = (q[[0, 0, 0, 0]], q[[0, 0, 0, 1]], q[[0, 0, 0, 3]]);
+        0.5 * (2.0 * xy).atan2(xx - yy)
+    }
+
+    #[test]
+    fn weak_anchoring_follows_rapini_papoulias() {
+        // torque balance at the weak wall (linear twist over d):
+        //   K φt/d = W/2 · sin 2(φ0 − φt)   ⇔   b φt/d = ½ sin 2(φ0 − φt)
+        let (nz, phi0, b) = (21, FRAC_PI_3, 5.0);
+        let d = (nz - 1) as f64;
+        let phi_t = weak_twist(b, phi0, nz);
+        let residual = b * phi_t / d - 0.5 * (2.0 * (phi0 - phi_t)).sin();
+        assert!(residual.abs() < 5e-3, "φt = {}, residual {}", phi_t, residual);
+        assert!(phi_t < phi0 - 0.1, "anchoring is not weak: {}", phi_t);
+    }
+
+    #[test]
+    fn anchoring_strength_interpolates_between_limits() {
+        let (nz, phi0) = (21, FRAC_PI_3);
+        assert!((weak_twist(0.05, phi0, nz) - phi0).abs() < 1e-2);  // b ≪ d: almost strong
+        assert!(weak_twist(1e4, phi0, nz).abs() < 1e-2);           // b ≫ d: hardly anchored
     }
 }

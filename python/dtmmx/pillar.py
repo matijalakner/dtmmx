@@ -60,6 +60,7 @@ class PillarCell(Imaging):
     betamax: float = 0.9
     betamax: float = 0.9
     frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
+    anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
     _grid: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -183,9 +184,10 @@ class PillarCell(Imaging):
 
     def relax(self, steps: int = 20_000, xi: Optional[float] = None, wafer: str = "homeotropic",
               tol: float = 1e-7, chunk: int = 1000):
-        """Relaxes the director with a Landau–de Gennes Q-tensor model (one elastic constant)
-        from the current director as the starting guess, with strong anchoring at the top,
-        the wafer and the pillars. Stores the result in `self.director` and returns
+        """Relaxes the director with a Landau–de Gennes Q-tensor model (elastic constants
+        `self.frank`, or one constant if None) from the current director as the starting
+        guess. The pillars are anchored strongly; the top and the wafer strongly, or weakly
+        if `anchoring_strength` is set. Stores the result in `self.director` and returns
         a dict with the number of steps and the last change.
 
         xi: elastic length in nm. The physical value (~10 nm) would need far smaller voxels
@@ -199,14 +201,41 @@ class PillarCell(Imaging):
         d0 = self.director_field()
         d0[fixed] = d_fixed[fixed]
         q = np.ascontiguousarray(director_to_q(d0, s_eq))
+        weak = {}
+        if self.anchoring_strength is not None:
+            weak = self._weak_anchoring(fixed, d_fixed, s_eq, xi)
         done, change = 0, np.inf
         while done < steps and change > tol:
             n = min(chunk, steps - done)
-            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank)
+            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank, **weak)
             done += n
         director, order = q_to_director(q)
         self.director = director
         return {"steps": done, "change": change, "S_eq": s_eq, "S_min": float(order.min())}
+    
+    def extrapolation_length(self):
+        """b = K/W in nm, with K the one-constant part 2S²L1 = (3K22 − K11 + K33)/3."""
+        if self.frank is None:
+            raise ValueError("weak anchoring needs the elastic constants in pN (frank=...), "
+                             "because what matters is the extrapolation length b = K/W")
+        k11, k22, k33 = self.frank
+        k_ref = (3 * k22 - k11 + k33) / 3                  # pN
+        return k_ref / self.anchoring_strength * 1e-3      # pN / (J/m²) = 1e-3 nm
+
+    def _weak_anchoring(self, fixed, d_fixed, s_eq, xi):
+        """Unfixes the two plates (except pillar voxels) and pulls them towards their easy
+        axes instead: rate = 2ξ²/(b·hz), see dtmmx_core::relax::Anchoring."""
+        b = self.extrapolation_length()
+        rate = np.zeros(fixed.shape)
+        pillar = self.pillar_mask()
+        for k in (0, -1):
+            plate = ~pillar[k]
+            fixed[k][plate] = False
+            rate[k][plate] = 2 * xi ** 2 / (b * self.dz)
+        easy = d_fixed.copy()
+        easy[rate == 0] = (0.0, 0.0, 1.0)      # unused, but must not be a zero vector (NaN)
+        q0 = np.ascontiguousarray(director_to_q(easy, s_eq))
+        return {"anchor_q0": q0, "anchor_rate": rate}
 
     # --- optics -------------------------------------------------------------
 

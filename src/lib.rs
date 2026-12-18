@@ -495,14 +495,16 @@ fn reflect_epsilon<'py>(
 /// Relaxes a Q-tensor field (Landau–de Gennes, gradient flow).
 ///
 /// q:      (nz, ny, nx, 5) float array of (Qxx, Qxy, Qxz, Qyy, Qyz); relaxed copy is returned
-/// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids);
-///         the first and last layers must be fixed
+/// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids)
 /// h:      grid spacings (hz, hy, hx); xi: elastic length, same unit
 /// a, b, c: bulk constants (dimensionless); steps: number of time steps
 /// frank:  (K11, K22, K33) in any unit (only ratios matter); None = one elastic constant
+/// anchor_q0, anchor_rate: weak anchoring, (nz, ny, nx, 5) preferred Q and (nz, ny, nx)
+///         pull rate (0 = none); a wall voxel must be fixed or have rate > 0
 /// Returns (q, change), change = largest change of any component in the last step.
 #[pyfunction]
-#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None))]
+#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None,
+                    anchor_q0 = None, anchor_rate = None))]
 #[allow(clippy::too_many_arguments)]
 fn relax_q<'py>(
     py: Python<'py>,
@@ -515,6 +517,8 @@ fn relax_q<'py>(
     b: f64,
     c: f64,
     frank: Option<(f64, f64, f64)>,
+    anchor_q0: Option<PyReadonlyArray4<'py, f64>>,
+    anchor_rate: Option<PyRO3<'py, f64>>,
 ) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
     let mut q = q.as_array().to_owned();
     let fixed = fixed.as_array().to_owned();
@@ -522,8 +526,28 @@ fn relax_q<'py>(
     if five != 5 || fixed.dim() != (nz, ny, nx) {
         return Err(PyValueError::new_err("need q (nz, ny, nx, 5) and fixed (nz, ny, nx)"));
     }
-    if (0..ny).any(|i| (0..nx).any(|j| !fixed[[0, i, j]] || !fixed[[nz - 1, i, j]])) {
-        return Err(PyValueError::new_err("the first and last layers must be fixed"));
+    let anchoring = match (anchor_q0, anchor_rate) {
+        (None, None) => None,
+        (Some(q0), Some(rate)) => {
+            let an = dtmmx_core::relax::Anchoring {
+                q0: q0.as_array().to_owned(),
+                rate: rate.as_array().to_owned(),
+            };
+            if an.q0.dim() != q.dim() || an.rate.dim() != (nz, ny, nx) {
+                return Err(PyValueError::new_err("anchor_q0 must be shaped like q, anchor_rate like fixed"));
+            }
+            if an.rate.iter().any(|r| !(*r >= 0.0)) {
+                return Err(PyValueError::new_err("anchor_rate must be >= 0"));
+            }
+            Some(an)
+        }
+        _ => return Err(PyValueError::new_err("give both anchor_q0 and anchor_rate, or neither")),
+    };
+    let held = |k: usize, i: usize, j: usize| {
+        fixed[[k, i, j]] || anchoring.as_ref().is_some_and(|an| an.rate[[k, i, j]] > 0.0)
+    };
+    if (0..ny).any(|i| (0..nx).any(|j| !held(0, i, j) || !held(nz - 1, i, j))) {
+        return Err(PyValueError::new_err("the first and last layers must be fixed or anchored"));
     }
     let mut p = dtmmx_core::relax::QParams::new(a, b, c, xi, [h.0, h.1, h.2]);
     if let Some((k11, k22, k33)) = frank {
@@ -532,7 +556,10 @@ fn relax_q<'py>(
         }
         p = p.with_frank(k11, k22, k33);
     }
-    let change = py.detach(|| dtmmx_core::relax::relax(&mut q, &fixed, &p, p.max_dt(), steps));
+    let dt = anchoring.as_ref().map_or(p.max_dt(), |an| an.max_dt(&p));
+    let change = py.detach(|| {
+        dtmmx_core::relax::relax_anchored(&mut q, &fixed, anchoring.as_ref(), &p, dt, steps)
+    });
     Ok((q.into_pyarray(py), change))
 }
 
