@@ -98,13 +98,22 @@ class Imaging:
         field[1] = np.sin(polarizer)
         return field
 
-    def intensity(self, wavelength: float, polarizer: float = 0.0, analyzer: float = np.pi / 2):
-        """Image (ny, nx) at one wavelength, between a polarizer and an analyzer (angles to x)."""
-        out = self.output(self.plane_wave(polarizer), wavelength)
+    def intensity(self, wavelength, polarizer=0.0, analyzer=np.pi/2,
+              na_condenser=0.0, na_objective=None, focus=0.0,
+              n_medium=1.0, max_directions=13):
+        from .microscope import illumination_directions, objective, tilted_wave
         a = np.array([np.cos(analyzer), np.sin(analyzer)])
-        return abs(a[0] * out[0] + a[1] * out[1]) ** 2   
+        total = np.zeros(self.shape)
+        dirs = illumination_directions(self.shape, self.pixelsize, wavelength,
+                                    na_condenser, max_directions)
+        for beta, phi, kx, ky in dirs:
+            field_in = tilted_wave(self.shape, self.pixelsize, kx, ky, polarizer)
+            out = self.output(field_in, wavelength, beta, phi)
+            out = objective(out, self.pixelsize, wavelength, na_objective, focus, n_medium)
+            total += abs(a[0] * out[0] + a[1] * out[1]) ** 2   # intensities add: incoherent
+        return total / len(dirs)
 
-    def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2):
+    def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2, **microscope):
         """Colour image (ny, nx, 3), sRGB, under D65 light, between polarizer and analyzer."""
         wavelengths = np.asarray(wavelengths, dtype=float)
         ny, nx = self.shape

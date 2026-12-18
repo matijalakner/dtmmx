@@ -492,16 +492,17 @@ fn reflect_epsilon<'py>(
     Ok(f.into_pyarray(py))
 }
 
-/// Relaxes a Q-tensor field (Landau–de Gennes, one elastic constant, gradient flow).
+/// Relaxes a Q-tensor field (Landau–de Gennes, gradient flow).
 ///
 /// q:      (nz, ny, nx, 5) float array of (Qxx, Qxy, Qxz, Qyy, Qyz); relaxed copy is returned
 /// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids);
 ///         the first and last layers must be fixed
 /// h:      grid spacings (hz, hy, hx); xi: elastic length, same unit
 /// a, b, c: bulk constants (dimensionless); steps: number of time steps
+/// frank:  (K11, K22, K33) in any unit (only ratios matter); None = one elastic constant
 /// Returns (q, change), change = largest change of any component in the last step.
 #[pyfunction]
-#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0))]
+#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None))]
 #[allow(clippy::too_many_arguments)]
 fn relax_q<'py>(
     py: Python<'py>,
@@ -513,6 +514,7 @@ fn relax_q<'py>(
     a: f64,
     b: f64,
     c: f64,
+    frank: Option<(f64, f64, f64)>,
 ) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
     let mut q = q.as_array().to_owned();
     let fixed = fixed.as_array().to_owned();
@@ -523,7 +525,13 @@ fn relax_q<'py>(
     if (0..ny).any(|i| (0..nx).any(|j| !fixed[[0, i, j]] || !fixed[[nz - 1, i, j]])) {
         return Err(PyValueError::new_err("the first and last layers must be fixed"));
     }
-    let p = dtmmx_core::relax::QParams { a, b, c, xi, h: [h.0, h.1, h.2] };
+    let mut p = dtmmx_core::relax::QParams::new(a, b, c, xi, [h.0, h.1, h.2]);
+    if let Some((k11, k22, k33)) = frank {
+        if k11 <= 0.0 || k22 <= 0.0 || k33 <= 0.0 {
+            return Err(PyValueError::new_err("the Frank constants must be positive"));
+        }
+        p = p.with_frank(k11, k22, k33);
+    }
     let change = py.detach(|| dtmmx_core::relax::relax(&mut q, &fixed, &p, p.max_dt(), steps));
     Ok((q.into_pyarray(py), change))
 }

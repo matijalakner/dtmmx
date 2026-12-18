@@ -30,6 +30,7 @@ from .sample import (
     q_to_director,
 )
 from .pillar import PillarCell
+from .materials import FIVE_CB
 
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
@@ -39,4 +40,5 @@ __all__ = [
     "reflect_epsilon", "propagate_epsilon", "director_to_epsilon", "q_to_director", 
     "director_to_q",
     "PillarCell",
+    "FIVE_CB",
 ]

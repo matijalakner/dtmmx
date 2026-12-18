@@ -58,6 +58,8 @@ class PillarCell(Imaging):
     planar_angle: float = 0.0
     director: Optional[object] = None
     betamax: float = 0.9
+    betamax: float = 0.9
+    frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
     _grid: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -200,7 +202,7 @@ class PillarCell(Imaging):
         done, change = 0, np.inf
         while done < steps and change > tol:
             n = min(chunk, steps - done)
-            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c)
+            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank)
             done += n
         director, order = q_to_director(q)
         self.director = director
