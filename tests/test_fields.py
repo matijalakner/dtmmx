@@ -50,3 +50,15 @@ def test_field_needs_elastic_constants():
     cell = planar_cell(electric_field=(0.0, 0.0, 1.0), frank=None)
     with pytest.raises(ValueError, match="pN"):
         cell.relax(wafer="planar", steps=10)
+
+def test_cholesteric_cell_of_half_a_pitch_twists_by_pi():
+    nz = 21
+    phi0 = 0.5 * np.pi * np.arange(nz) / (nz - 1)           # seed halfway to the π twist
+    start = np.zeros((nz, 4, 4, 3))
+    start[..., 0], start[..., 1] = np.cos(phi0)[:, None, None], np.sin(phi0)[:, None, None]
+    cell = planar_cell(nz=nz, director=start, helix_pitch=4000.0)   # pitch = 2·thickness
+    cell.relax(wafer="planar", xi=cell.dz, steps=150_000, tol=1e-11)
+    d = cell.director_field()[:, 0, 0]
+    phi = np.unwrap(2 * np.arctan2(d[:, 1], d[:, 0])) / 2
+    phi -= phi[0]
+    assert phi == pytest.approx(np.pi * np.arange(nz) / (nz - 1), abs=0.03)

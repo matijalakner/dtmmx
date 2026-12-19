@@ -45,6 +45,8 @@ class PillarCell(Imaging):
     electric_field: (Ex, Ey, Ez) in V/µm, uniform (the field of the electrodes, not
                     corrected for the LC's own dielectric response); needs `frank` and
     delta_eps:      the dielectric anisotropy ε∥ − ε⊥ (5CB ≈ +13)
+    helix_pitch:    cholesteric pitch in nm (None: nematic). Positive: the twist grows
+                    downwards (+z) in the right-handed (x, y, z) frame of the cell.
     """
     pitch: float
     pillar_radius: float
@@ -69,6 +71,7 @@ class PillarCell(Imaging):
     anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
     electric_field: Optional[tuple] = None
     delta_eps: float = 0.0 
+    helix_pitch: Optional[float] = None
     _grid: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -216,7 +219,7 @@ class PillarCell(Imaging):
         while done < steps and change > tol:
             n = min(chunk, steps - done)
             q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank,
-                            field=self._field(s_eq, xi), **weak)
+                            q0=self._q0(), field=self._field(s_eq, xi), **weak)
             done += n
         director, order = q_to_director(q)
         self.director = director
@@ -246,6 +249,9 @@ class PillarCell(Imaging):
         q0 = np.ascontiguousarray(director_to_q(easy, s_eq))
         return {"anchor_q0": q0, "anchor_rate": rate}
     
+    def _q0(self):
+        return 0.0 if self.helix_pitch is None else 2 * np.pi / self.helix_pitch
+
     def _field(self, s_eq, xi):
         """(direction, c_E) for the Rust relaxation: c_E = 2·S·ξ²·ε0·Δε·E² / K_ref, with K_ref
         = 2S²L1 the energy scale of the model (see extrapolation_length)."""

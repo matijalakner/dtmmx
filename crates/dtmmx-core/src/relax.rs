@@ -6,10 +6,15 @@
 //! Free energy density (dimensionless):
 //!   f = a/2·tr Q² − b/3·tr Q³ + c/4·(tr Q²)² + ξ²/2·|∇Q|²
 //! and the gradient flow is ∂Q/∂t = −δF/δQ (made traceless).
+//!
 //! Optional term:
 //!   field  f_E = −c_E/2 · u·Q·u (u a unit vector): with c_E > 0 the director turns towards
 //!          u (positive dielectric anisotropy), with c_E < 0 away from it. For
 //!          Q = S(n⊗n − I/3) this is −½·c_E·S·(u·n)² + const, so ε0·Δε·E² = c_E·S.
+//!
+//!   chirality   f_ch = 2·q0·L1·k22·ε_ikl·Q_ij·∂kQ_lj   (k22 = K22 in units of 2S²L1), which
+//!               for Q = S(n⊗n − I/3) is K22·q0·n·(∇×n): a helix with pitch 2π/q0 is preferred
+
 
 use ndarray::{Array3, Array4, Axis, Zip};
 
@@ -26,11 +31,12 @@ pub struct QParams {
     pub field_coupling: f64,
     pub xi: f64,      // elastic length ξ (same unit as the grid spacings)
     pub h: [f64; 3],  // grid spacings (hz, hy, hx)
+    pub q0: f64, // chiral wavenumber q0 = 2π/pitch (1/length; 0: nematic)
 }
 
 impl QParams {
     pub fn new(a: f64, b: f64, c: f64, xi: f64, h: [f64; 3]) -> QParams {
-        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0, field_dir: [0.0, 0.0, 1.0], field_coupling: 0.0 }
+        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0, field_dir: [0.0, 0.0, 1.0], field_coupling: 0.0, q0: 0.0 }
     }
 
     /// Sets l2, l3 from K11 : K22 : K33 (any unit, only ratios matter).
@@ -61,7 +67,8 @@ impl QParams {
     pub fn max_dt(&self) -> f64 {
         let k: f64 = self.h.iter().map(|h| 1.0 / (h * h)).sum();
         let stiffest = 1.0 + self.l2.abs() + 2.0 * self.l3.abs() * self.s_eq();
-        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0 + self.field_coupling.abs())
+        let chiral = 2.0 * self.q0.abs() * self.xi * self.xi * k.sqrt();
+        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0 + chiral + self.field_coupling.abs())
     }
 
     /// An external field along `direction` with coupling c_E (see the module notes).
@@ -79,7 +86,63 @@ impl QParams {
         let k11 = 2.0 * s * s * self.xi * self.xi * self.frank()[0];
         (std::f64::consts::PI / d).powi(2) * k11 / s
     }
+
+    /// A cholesteric: preferred helix with wavenumber q0 = 2π/pitch (1/length; 0: nematic), (sign = handedness).
+    pub fn with_chirality(mut self, q0: f64) -> QParams {
+        self.q0 = q0;
+        self
+    }
 }
+
+/// Centred-difference gradient at a voxel, g[l][a][b] = ∂_l Q_ab (l = x, y, z): periodic in
+/// x and y, one-sided at the z walls.
+fn node_gradient(q: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
+    let (nz, ny, nx, _) = q.dim();
+    let [hz, hy, hx] = h;
+    let at = |k: usize, i: usize, j: usize| full(q.slice(ndarray::s![k, i, j, ..]).as_slice().unwrap());
+    let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
+    let pairs = [
+        (at(k, i, (j + 1) % nx), at(k, i, (j + nx - 1) % nx), if nx > 1 { 0.5 / hx } else { 0.0 }),
+        (at(k, (i + 1) % ny, j), at(k, (i + ny - 1) % ny, j), if ny > 1 { 0.5 / hy } else { 0.0 }),
+        (at(kp, i, j), at(km, i, j), if kp == km { 0.0 } else { 1.0 / ((kp - km) as f64 * hz) }),
+    ];
+    let mut g = [[[0.0; 3]; 3]; 3];
+    for (l, (p, m, w)) in pairs.iter().enumerate() {
+        for a in 0..3 {
+            for b in 0..3 {
+                g[l][a][b] = (p[a][b] - m[a][b]) * w;
+            }
+        }
+    }
+    g
+}
+
+/// Levi-Civita symbol as a constant
+const LEVI: [[[f64; 3]; 3]; 3] = [
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+    [[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+];
+
+/// −δF/δQ of the chiral term f = c·ε_ikl·Q_ij·∂kQ_lj, which is −2c·ε_akl·∂kQ_lb
+/// (before the symmetric traceless projection).
+fn chiral_force(g: &[[[f64; 3]; 3]; 3], c: f64) -> [[f64; 3]; 3] {
+    let mut t = [[0.0; 3]; 3];
+    for a in 0..3 {
+        for b in 0..3 {
+            let mut s = 0.0;
+            for k in 0..3 {
+                for l in 0..3 {
+                    s += LEVI[a][k][l] * g[k][l][b];
+                    
+                }
+            }
+            t[a][b] = -2.0 * c * s; 
+        }
+    }
+    t
+}
+
 
 /// Full 3x3 matrix from the 5 stored components.
 fn full(q: &[f64]) -> [[f64; 3]; 3] {
@@ -280,6 +343,13 @@ pub fn relax_anchored(
                         force[c] += e[c];
                     }
                 }
+                if p.q0 != 0.0 {
+                    let c = 2.0 * p.q0 * p.xi * p.xi * p.frank()[1];
+                    let e = project(&chiral_force(&node_gradient(cur, k, i, j, p.h), c));
+                    for c in 0..5 {
+                        force[c] += e[c];
+                    }
+                }
                 if three {
                     let t = cell_force(&cells, k, i, j, p.h);
                     let e = project(&t);
@@ -318,6 +388,7 @@ pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, st
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_3;
+    use std::f64::consts::PI;
 
     fn params(h: f64) -> QParams {
         QParams::new(-1.0, 1.0, 4.0, h, [h, h, h])
@@ -550,5 +621,60 @@ mod tests {
         assert!(below < 1e-3, "below threshold: {}", below);
         assert!(just > 0.1 && just < above, "1.1·Ec: {}, 1.5·Ec: {}", just, above);
         assert!(above > 0.6, "above threshold: {}", above);
+    }
+
+    /// Twist angle per layer of a planar cell (x at both walls), seeded with a twist of
+    /// π/2 — exactly halfway between the untwisted cell and the π-twisted one, so that
+    /// only the chirality decides — and relaxed. Unwrapped (n and −n are the same).
+    fn chiral_twist(p: &QParams, nz: usize, steps: usize) -> Vec<f64> {
+        let d = (nz - 1) as f64;
+        let seed = |k: usize| {
+            let phi = 0.5 * PI * k as f64 / d;
+            [phi.cos(), phi.sin(), 0.0]
+        };
+        let q = seeded_cell(p, nz, seed, steps);
+        let mut prev = 0.0;
+        (0..nz)
+            .map(|k| {
+                let (xx, xy, yy) = (q[[k, 0, 0, 0]], q[[k, 0, 0, 1]], q[[k, 0, 0, 3]]);
+                let mut phi = 0.5 * (2.0 * xy).atan2(xx - yy);
+                while phi < prev - 0.5 * PI {
+                    phi += PI;
+                }
+                while phi > prev + 0.5 * PI {
+                    phi -= PI;
+                }
+                prev = phi;
+                phi
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cholesteric_half_pitch_cell_twists_by_pi_with_the_right_hand() {
+        // d = pitch/2, seeded with a +π/2 twist. With q0 > 0 the helix (twist growing along
+        // +z) fits with a π twist; with q0 < 0 the opposite hand is preferred, the seed
+        // untwists, and the cell stays in the untwisted local minimum: going on to −π would
+        // need a defect, because the anchoring fixes the twist modulo π.
+        let nz = 21;
+        let d = (nz - 1) as f64;
+        for &sign in &[1.0, -1.0] {
+            let phi = chiral_twist(&params(1.0).with_chirality(sign * PI / d), nz, 60_000);
+            for (k, &f) in phi.iter().enumerate() {
+                let expected = if sign > 0.0 { PI * k as f64 / d } else { 0.0 };
+                assert!((f - expected).abs() < 0.03, "q0 sign {} layer {}: {} vs {}", sign, k, f, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cholesteric_pitch_does_not_depend_on_the_elastic_anisotropy() {
+        // the chiral term is scaled by K22, so the preferred pitch stays 2π/q0 for 5CB too
+        let nz = 21;
+        let d = (nz - 1) as f64;
+        let p = params(1.0).with_frank(6.4, 3.0, 10.0).with_chirality(PI / d);
+        let phi = chiral_twist(&p, nz, 150_000);
+        assert!((phi[nz / 2] - PI / 2.0).abs() < 0.03, "middle layer: {}", phi[nz / 2]);
+        assert!((phi[nz - 1] - PI).abs() < 1e-9);
     }
 }

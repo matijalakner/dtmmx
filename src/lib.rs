@@ -508,10 +508,11 @@ fn reflect_epsilon<'py>(
 /// anchor_q0, anchor_rate: weak anchoring, (nz, ny, nx, 5) preferred Q and (nz, ny, nx)
 ///         pull rate (0 = none); a wall voxel must be fixed or have rate > 0
 /// field:  (direction (3,), coupling c_E): dielectric coupling −c_E/2·u·Q·u (None: no field)
+/// q0:     chiral wavenumber 2π/pitch, 1/(unit of h) (0: nematic; sign = handedness)
 /// Returns (q, change), change = largest change of any component in the last step.
 #[pyfunction]
 #[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None,
-                    anchor_q0 = None, anchor_rate = None, field = None))]
+                    anchor_q0 = None, anchor_rate = None, field = None, q0 = 0.0))]
 #[allow(clippy::too_many_arguments)]
 fn relax_q<'py>(
     py: Python<'py>,
@@ -527,6 +528,7 @@ fn relax_q<'py>(
     anchor_q0: Option<PyReadonlyArray4<'py, f64>>,
     anchor_rate: Option<PyRO3<'py, f64>>,
     field: Option<((f64, f64, f64), f64)>,
+    q0: f64,
 ) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
     let mut q = q.as_array().to_owned();
     let fixed = fixed.as_array().to_owned();
@@ -564,6 +566,7 @@ fn relax_q<'py>(
         }
         p = p.with_frank(k11, k22, k33);
     }
+    p = p.with_chirality(q0);
     if let Some(((ux, uy, uz), coupling)) = field {
         if ux * ux + uy * uy + uz * uz == 0.0 {
             return Err(PyValueError::new_err("the field direction must not be zero."));
