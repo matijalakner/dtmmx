@@ -42,6 +42,9 @@ class PillarCell(Imaging):
     planar_angle:   in-plane direction of planar anchoring (radians to x)
     director:       optional function director(x, y, z, cell) -> (..., 3), or an array
                     (nz, ny, nx, 3); if None, `default_director` is used
+    electric_field: (Ex, Ey, Ez) in V/µm, uniform (the field of the electrodes, not
+                    corrected for the LC's own dielectric response); needs `frank` and
+    delta_eps:      the dielectric anisotropy ε∥ − ε⊥ (5CB ≈ +13)
     """
     pitch: float
     pillar_radius: float
@@ -64,6 +67,8 @@ class PillarCell(Imaging):
     npass: int = 1
     frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
     anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
+    electric_field: Optional[tuple] = None
+    delta_eps: float = 0.0 
     _grid: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -210,7 +215,8 @@ class PillarCell(Imaging):
         done, change = 0, np.inf
         while done < steps and change > tol:
             n = min(chunk, steps - done)
-            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank, **weak)
+            q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank,
+                            field=self._field(s_eq, xi), **weak)
             done += n
         director, order = q_to_director(q)
         self.director = director
@@ -239,7 +245,23 @@ class PillarCell(Imaging):
         easy[rate == 0] = (0.0, 0.0, 1.0)      # unused, but must not be a zero vector (NaN)
         q0 = np.ascontiguousarray(director_to_q(easy, s_eq))
         return {"anchor_q0": q0, "anchor_rate": rate}
-
+    
+    def _field(self, s_eq, xi):
+        """(direction, c_E) for the Rust relaxation: c_E = 2·S·ξ²·ε0·Δε·E² / K_ref, with K_ref
+        = 2S²L1 the energy scale of the model (see extrapolation_length)."""
+        if self.electric_field is None or self.delta_eps == 0.0:
+            return None
+        e = np.asarray(self.electric_field, dtype=float) * 1e6          # V/µm → V/m
+        if not np.any(e):
+            return None
+        if self.frank is None:
+            raise ValueError("an electric field needs the elastic constants in pN (frank=...)")
+        k11, k22, k33 = self.frank
+        k_ref = (3 * k22 - k11 + k33) / 3 * 1e-12                        # pN → N
+        eps0 = 8.8541878128e-12
+        coupling = 2 * s_eq * (xi * 1e-9) ** 2 * eps0 * self.delta_eps * (e @ e) / k_ref
+        return tuple(e / np.linalg.norm(e)), coupling
+        
     # --- optics -------------------------------------------------------------
 
     def epsilon(self, wavelength: float):

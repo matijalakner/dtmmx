@@ -6,6 +6,10 @@
 //! Free energy density (dimensionless):
 //!   f = a/2·tr Q² − b/3·tr Q³ + c/4·(tr Q²)² + ξ²/2·|∇Q|²
 //! and the gradient flow is ∂Q/∂t = −δF/δQ (made traceless).
+//! Optional term:
+//!   field  f_E = −c_E/2 · u·Q·u (u a unit vector): with c_E > 0 the director turns towards
+//!          u (positive dielectric anisotropy), with c_E < 0 away from it. For
+//!          Q = S(n⊗n − I/3) this is −½·c_E·S·(u·n)² + const, so ε0·Δε·E² = c_E·S.
 
 use ndarray::{Array3, Array4, Axis, Zip};
 
@@ -17,13 +21,16 @@ pub struct QParams {
     pub c: f64,
     pub l2: f64,
     pub l3: f64,
+    /// external field: unit direction and coupling c_E (0: no field)
+    pub field_dir: [f64; 3],
+    pub field_coupling: f64,
     pub xi: f64,      // elastic length ξ (same unit as the grid spacings)
     pub h: [f64; 3],  // grid spacings (hz, hy, hx)
 }
 
 impl QParams {
     pub fn new(a: f64, b: f64, c: f64, xi: f64, h: [f64; 3]) -> QParams {
-        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0 }
+        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0, field_dir: [0.0, 0.0, 1.0], field_coupling: 0.0 }
     }
 
     /// Sets l2, l3 from K11 : K22 : K33 (any unit, only ratios matter).
@@ -54,7 +61,23 @@ impl QParams {
     pub fn max_dt(&self) -> f64 {
         let k: f64 = self.h.iter().map(|h| 1.0 / (h * h)).sum();
         let stiffest = 1.0 + self.l2.abs() + 2.0 * self.l3.abs() * self.s_eq();
-        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0)
+        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0 + self.field_coupling.abs())
+    }
+
+    /// An external field along `direction` with coupling c_E (see the module notes).
+    pub fn with_field(mut self, direction: [f64; 3], coupling: f64) -> QParams {
+        let n = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
+        self.field_dir = [direction[0] / n, direction[1] / n, direction[2] / n];
+        self.field_coupling = coupling;
+        self
+    }
+
+    /// Field coupling c_E at the splay Freedericksz threshold of a cell of thickness d
+    /// (planar anchoring, field along the normal, positive anisotropy): E_c = (π/d)√(K11/ε0Δε).
+    pub fn freedericksz_coupling(&self, d: f64) -> f64 {
+        let s = self.s_eq();
+        let k11 = 2.0 * s * s * self.xi * self.xi * self.frank()[0];
+        (std::f64::consts::PI / d).powi(2) * k11 / s
     }
 }
 
@@ -248,6 +271,15 @@ pub fn relax_anchored(
                 let (jp, jm) = ((j + 1) % nx, (j + ny - 1) % nx);
                 let here = cur.slice(ndarray::s![k, i, j, ..]);
                 let mut force = bulk_force(here.as_slice().unwrap(), p);
+                if p.field_coupling != 0.0 {
+                    let u = p.field_dir;
+                    let c_e = p.field_coupling;
+                    let uu: [[f64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| 0.5 * c_e * u[a] * u[b]));
+                    let e = project(&uu);
+                    for c in 0..5 {
+                        force[c] += e[c];
+                    }
+                }
                 if three {
                     let t = cell_force(&cells, k, i, j, p.h);
                     let e = project(&t);
@@ -479,5 +511,44 @@ mod tests {
         let (nz, phi0) = (21, FRAC_PI_3);
         assert!((weak_twist(0.05, phi0, nz) - phi0).abs() < 1e-2);  // b ≪ d: almost strong
         assert!(weak_twist(1e4, phi0, nz).abs() < 1e-2);           // b ≫ d: hardly anchored
+    }
+
+    /// Planar cell (x at both walls), interior seeded with a profile n(k), relaxed.
+    fn seeded_cell(p: &QParams, nz: usize, seed: impl Fn(usize) -> [f64; 3], steps: usize) -> Array4<f64> {
+        let (mut q, fixed) = cell(nz, [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], p);
+        let s = p.s_eq();
+        for k in 1..nz - 1 {
+            let v = q_of(seed(k), s);
+            for i in 0..2 {
+                for j in 0..2 {
+                    for c in 0..5 {
+                        q[[k, i, j, c]] = v[c];
+                    }
+                }
+            }
+        }
+        relax(&mut q, &fixed, p, p.max_dt(), steps);
+        q
+    }
+
+    fn mid_tilt(q: &Array4<f64>) -> f64 {
+        let k = q.dim().0 / 2;
+        let (xx, xz, yy) = (q[[k, 0, 0, 0]], q[[k, 0, 0, 2]], q[[k, 0, 0, 3]]);
+        (0.5 * (2.0 * xz).atan2(2.0 * xx + yy)).abs()
+    }
+
+    #[test]
+    fn freedericksz_threshold() {
+        // planar cell, field along z: no deformation below E_c, a tilt above it
+        let nz = 21;
+        let base = params(1.0).with_frank(6.4, 3.0, 10.0);
+        let ec = base.freedericksz_coupling((nz - 1) as f64);
+        let seed = |_k: usize| [0.05f64.cos(), 0.0, 0.05f64.sin()];
+        let below = mid_tilt(&seeded_cell(&base.with_field([0.0, 0.0, 1.0], 0.8 * ec), nz, seed, 60_000));
+        let above = mid_tilt(&seeded_cell(&base.with_field([0.0, 0.0, 1.0], 1.5 * ec), nz, seed, 60_000));
+        let just = mid_tilt(&seeded_cell(&base.with_field([0.0, 0.0, 1.0], 1.1 * ec), nz, seed, 60_000));
+        assert!(below < 1e-3, "below threshold: {}", below);
+        assert!(just > 0.1 && just < above, "1.1·Ec: {}, 1.5·Ec: {}", just, above);
+        assert!(above > 0.6, "above threshold: {}", above);
     }
 }
