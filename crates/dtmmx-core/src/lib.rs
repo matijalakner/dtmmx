@@ -3,6 +3,7 @@ pub mod diffraction;
 pub mod director;
 pub mod dispersion;
 pub mod eig;
+pub mod interface;
 pub mod jones;
 pub mod material;
 pub mod modes;

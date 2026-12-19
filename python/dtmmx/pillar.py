@@ -59,6 +59,9 @@ class PillarCell(Imaging):
     director: Optional[object] = None
     betamax: float = 0.9
     betamax_inside: float = 0.9
+    n_in: Optional[Index] = None
+    n_out: Optional[Index] = None
+    npass: int = 1
     frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
     anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
     _grid: dict = field(default_factory=dict, init=False, repr=False)
@@ -246,16 +249,3 @@ class PillarCell(Imaging):
         n_pillar = _at(self.n_pillar, wavelength)
         eps[self.pillar_mask()] = n_pillar**2 * np.eye(3) 
         return np.ascontiguousarray(eps)
-
-    def output(self, field, wavelength: float, beta: float = 0.0, phi: float = 0.0):
-        """Reflected field (with a mirror) or transmitted field (mirror=None)."""
-        field = np.ascontiguousarray(field, dtype=complex)
-        eps = self.epsilon(wavelength)
-        if self.mirror is None:
-            out = _core.propagate_epsilon(field, self.pixelsize, wavelength, eps, self.dz,
-                                          beta, phi, self.betamax_inside)
-        else:
-            out = _core.reflect_epsilon(field, self.pixelsize, wavelength, eps, self.dz,
-                                        _at(self.mirror, wavelength), beta, phi,
-                                        self.betamax_inside)
-        return self.leave(out, wavelength)

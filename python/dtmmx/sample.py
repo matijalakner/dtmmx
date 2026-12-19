@@ -87,8 +87,18 @@ def q_to_director(q):
 #   the image
 # -----------------------------------------------------------------------------
 class Imaging:
-    """Microscope images for any sample that provides `shape` (ny, nx) and
-    `output(field, wavelength)`."""
+    """Optics and microscope images for any sample that provides `shape` (ny, nx),
+    `pixelsize`, `dz` and `epsilon(wavelength)` -> (nz, ny, nx, 3, 3), plus the fields
+    `mirror`, `n_in`, `n_out`, `npass`, `betamax` and `betamax_inside`.
+
+    n_in, n_out: media above and below the sample (e.g. a cover glass, 1.5). None: no
+                 interface, the field enters and leaves the sample unchanged (as if index
+                 matched). Their Fresnel transmission and reflection are included.
+    npass:       how many times the light may cross the sample. 1: single pass. With
+                 interfaces (n_in, n_out or a mirror) more passes add the light reflected
+                 back and forth between them (Fabry–Pérot fringes, the cavity between a
+                 cover and a mirror). Reflections inside the sample are not included.
+    """
 
     def plane_wave(self, polarizer: float = 0.0):
         """Uniform illumination, linearly polarized at angle `polarizer` to x."""
@@ -122,11 +132,52 @@ class Imaging:
             spectra[:, k] = self.intensity(wl, polarizer, analyzer).ravel()
         return _core.spectrum_to_rgb(wavelengths, spectra).reshape(ny, nx, 3)
 
+    def output(self, field, wavelength: float, beta: float = 0.0, phi: float = 0.0):
+        """The field leaving the ample towards the detector: reflected if there is a 
+        mirror, transmitted otherwise. `field` is the incoming field (2, ny, nx) in the
+        medium above the sample; beta, phi its main direction (for the local correction)."""
+        f = np.ascontiguousarray(field, dtype=complex)
+        eps = self.epsilon(wavelength)
+        top, bottom = eps[0].mean(axis=(0, 1)), eps[-1].mean(axis=(0, 1))
+        e_in = None if self.n_in is None else _at(self.n_in, wavelength) ** 2 * np.eye(3, dtype=complex)
+        e_out = None if self.n_out is None else _at(self.n_out, wavelength) ** 2 * np.eye(3, dtype=complex) 
+        args = (self.pixelsize, wavelength)
+        bm = self.betamax_inside
+        out = np.zeros_like(f)
+        if e_in is not None:
+            f, reflected = _core.interface(f, *args, e_in, top, True, bm)
+            if self.mirror is not None:
+                out += reflected
+        if self.mirror is None:
+            up_eps = np.ascontiguousarray(eps[::-1])
+            for k in range(self.npass):
+                f = _core.propagate_epsilon(f, *args, eps, self.dz, beta, phi, bm, True)
+                if e_out is None:
+                    out += f
+                    break
+                t, b = _core.interface(f, *args, bottom, e_out, True, bm)
+                out += t
+                if e_in is None or k == self.npass - 1:
+                    break
+                b = _core.propagate_epsilon(b, *args, up_eps, self.dz, beta, phi, bm, False)
+                _, f = _core.interface(b, *args, top, e_in, False, bm)
+        else:
+            mirror = _at(self.mirror, wavelength)
+            for k in range(self.npass):
+                up = _core.reflect_epsilon(f, *args, eps, self.dz, mirror)
+                if e_in is None:
+                    out += up
+                    break
+                t, f = _core.interface(up, *args, top, e_in, False, bm)
+                out += t
+        return self.leave(out, wavelength)
+
     def leave(self, field, wavelength: float):
         """What leaves the sample towards the detector: plane waves with beta >= `betamax`
         (vacuum units, sin of the angle in air) cannot get out into the air."""
         from .microscope import objective
         return objective(field, self.pixelsize, wavelength, na=self.betamax)
+
 # ---------------------------------------------------------------------------
 #   the sample
 # ---------------------------------------------------------------------------
@@ -151,6 +202,9 @@ class Sample(Imaging):
     mirror: Optional[Index] = None
     betamax: float = 0.9
     betamax_inside: float = 0.9
+    n_in: Optional[Index] = None
+    n_out: Optional[Index] = None
+    npass: int = 1
 
     def __post_init__(self):
         self.director = np.ascontiguousarray(self.director, dtype=float)
@@ -169,15 +223,7 @@ class Sample(Imaging):
         """Thickness of one layer."""
         return self.thickness / self.director.shape[0]
 
-    def output(self, field, wavelength: float, beta: float = 0.0, phi: float = 0.0):
-        """The field after the sample: reflected if there is a mirror, transmitted otherwise."""
-        no, ne = _at(self.no, wavelength), _at(self.ne, wavelength)
-        field = np.ascontiguousarray(field, dtype=complex)
-        if self.mirror is None:
-            out = _core.propagate_director(field, self.pixelsize, wavelength, self.director,
-                                           no, ne, self.dz, beta, phi, self.betamax_inside)
-        else:
-            out = _core.reflect_director(field, self.pixelsize, wavelength, self.director,
-                                         no, ne, self.dz, _at(self.mirror, wavelength),
-                                         beta, phi, self.betamax_inside)
-        return self.leave(out, wavelength)
+    def epsilon(self, wavelength: float):
+        """Dielectric tensor in every voxel at a wavelength, (nz, ny, nx, 3, 3)."""
+        eps = director_to_epsilon(self.director, _at(self.no, wavelength), _at(self.ne, wavelength))
+        return np.ascontiguousarray(eps)

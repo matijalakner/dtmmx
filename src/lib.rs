@@ -438,10 +438,12 @@ fn director_layers_3d(
 }
 
 /// Like `propagate_director`, but with the dielectric tensor given in every voxel:
-/// epsilon has shape (nz, ny, nx, 3, 3), top layer first. This allows samples mode of
-/// several materials (e.g. a liquid crystal between solid pillars).
+/// epsilon has shape (nz, ny, nx, 3, 3), in the order the light meets the layers. This
+/// allows samples made of several materials (e.g. a liquid crystal between solid pillars).
+/// forward: True for light travelling down (+z), False for light travelling up (−z); for
+/// upward light give the layers bottom first.
 #[pyfunction]
-#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, beta = 0.0, phi = 0.0, betamax = 0.9))]
+#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, beta = 0.0, phi = 0.0, betamax = 0.9, forward = true))]
 #[allow(clippy::too_many_arguments)]
 fn propagate_epsilon<'py>(
     py: Python<'py>,
@@ -453,12 +455,13 @@ fn propagate_epsilon<'py>(
     beta: f64,
     phi: f64,
     betamax: f64,
+    forward: bool,
 ) -> PyResult<Bound<'py, PyArray3<C>>> {
     let mut f = field.as_array().to_owned();
     let layers = epsilon_layer_3d(&f, epsilon)?;
     let ok = py.detach(|| {
         let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
-        dtmmx_core::diffraction::propagate_stack(&mut f, pixelsize, wavelength, &refs, dz, beta, phi, true, betamax)
+        dtmmx_core::diffraction::propagate_stack(&mut f, pixelsize, wavelength, &refs, dz, beta, phi, forward, betamax)
     });
     if !ok {
         return Err(PyValueError::new_err("a mode matrix could not be inverted"));
@@ -566,6 +569,43 @@ fn relax_q<'py>(
     Ok((q.into_pyarray(py), change))
 }
 
+fn eps33(e: PyReadonlyArray2<'_, C>) -> PyResult<Epsilon> {
+    let e = e.as_array();
+    if e.shape() != [3, 3] {
+        return Err(PyValueError::new_err("a dielectric tensor must have shape (3, 3)"));
+    }
+    Ok(Epsilon { t: std::array::from_fn(|a| std::array::from_fn(|b| e[[a, b]])) })
+}
+
+/// Flat interface between two homogeneous media A and B, plane wave by plane wave.
+///
+/// field:     (2, ny, nx) waves in A arriving at the interface
+/// eps_a, eps_b: (3, 3) dielectric tensors
+/// forward:   True: the waves travel +z (B below A); False: −z (B above A)
+/// Returns (transmitted, reflected): the field in B and the field reflected back into A.
+#[pyfunction]
+#[pyo3(signature = (field, pixelsize, wavelength, eps_a, eps_b, forward = true, betamax = 0.9))]
+#[allow(clippy::too_many_arguments)]
+fn interface<'py>(
+    py: Python<'py>,
+    field: PyRO3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    eps_a: PyReadonlyArray2<'py, C>,
+    eps_b: PyReadonlyArray2<'py, C>,
+    forward: bool,
+    betamax: f64,
+) -> PyResult<(Bound<'py, PyArray3<C>>, Bound<'py, PyArray3<C>>)> {
+    let mut f = field.as_array().to_owned();
+    if f.dim().0 != 2 {
+        return Err(PyValueError::new_err("field must have shape (2, ny, nx)"));
+    }
+    let (a, b) = (eps33(eps_a)?, eps33(eps_b)?);
+    let r = py.detach(|| dtmmx_core::interface::apply_interface(&mut f, pixelsize, wavelength, &a, &b, forward, betamax));
+    let r = r.ok_or_else(|| PyValueError::new_err("interface: singular mode matrix"))?;
+    Ok((f.into_pyarray(py), r.into_pyarray(py)))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -581,6 +621,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(relax_q, m)?)?;
+    m.add_function(wrap_pyfunction!(interface, m)?)?;      
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
