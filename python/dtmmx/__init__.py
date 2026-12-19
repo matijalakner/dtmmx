@@ -31,6 +31,8 @@ from .sample import (
 )
 from .pillar import PillarCell
 from .materials import FIVE_CB
+from . import beams
+from .beams import aperture, focused_beam, gaussian_beam
 
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
@@ -41,4 +43,5 @@ __all__ = [
     "director_to_q",
     "PillarCell",
     "FIVE_CB",
+    "aperture", "focused_beam", "gaussian_beam",
 ]
