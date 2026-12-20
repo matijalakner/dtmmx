@@ -19,7 +19,6 @@ def _at(n: Index, wavelength: float) -> complex:
     """Evaluates a refractive index at a wavelength (a number is used as it is)."""
     return complex(n(wavelength)) if callable(n) else complex(n)
 
-
 # ---------------------------------------------------------------------------
 # director fields
 # ---------------------------------------------------------------------------
@@ -192,6 +191,8 @@ class Sample(Imaging):
     no, ne:     ordinary and extraordinary index (numbers or dispersion models)
     mirror:     refractive index of a mirror under the LC (None: no mirror, transmission)
     betamax:    plane waves with beta >= betamax are dropped
+    mask, n_host: optional (nz, ny, nx) bool array of LC voxels; the others are an
+                isotropic host of index n_host (droplets, inclusions)
     """
 
     director: np.ndarray
@@ -205,6 +206,8 @@ class Sample(Imaging):
     n_in: Optional[Index] = None
     n_out: Optional[Index] = None
     npass: int = 1
+    mask: Optional[np.ndarray] = None
+    n_host: Index = 1.5
 
     def __post_init__(self):
         self.director = np.ascontiguousarray(self.director, dtype=float)
@@ -212,6 +215,10 @@ class Sample(Imaging):
             raise ValueError(f"director must have shape (nz, ny, nx, 3), got {self.director.shape}")
         if self.thickness <= 0 or self.pixelsize <= 0:
             raise ValueError("thickness and pixelsize must be positive")
+        if self.mask is not None:
+            self.mask = np.asarray(self.mask, dtype=bool)
+            if self.mask.shape != self.director.shape[:3]:
+                raise ValueError("mask must have shape (nz, ny, nx) like the director")
 
     @property
     def shape(self):
@@ -226,4 +233,6 @@ class Sample(Imaging):
     def epsilon(self, wavelength: float):
         """Dielectric tensor in every voxel at a wavelength, (nz, ny, nx, 3, 3)."""
         eps = director_to_epsilon(self.director, _at(self.no, wavelength), _at(self.ne, wavelength))
+        if self.mask is not None:
+            eps[~self.mask] = _at(self.n_host, wavelength) ** 2 * np.eye(3)
         return np.ascontiguousarray(eps)
