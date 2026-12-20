@@ -6,6 +6,7 @@ pub mod eig;
 pub mod interface;
 pub mod jones;
 pub mod material;
+pub mod medium;
 pub mod modes;
 pub mod reflection;
 pub mod relax;

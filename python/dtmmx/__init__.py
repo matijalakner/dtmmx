@@ -36,6 +36,8 @@ from .materials import FIVE_CB
 from .beams import aperture, focused_beam, gaussian_beam
 from .generators import cholesteric, cholesteric_droplet, nematic_droplet, sphere_mask
 from .io import load_sample, read_director, read_raw, save_sample
+from .media import chiral_medium, magnetic_medium, stack_rt_general
+
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
     "propagate_director", "propagate_scalar", "propagate_vector", "reflect_director",

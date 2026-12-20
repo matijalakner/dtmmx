@@ -617,6 +617,59 @@ fn interface<'py>(
     Ok((f.into_pyarray(py), r.into_pyarray(py)))
 }
 
+fn m33(e: &PyReadonlyArray2<'_, C>) -> PyResult<[[C; 3]; 3]> {
+    let e = e.as_array();
+    if e.shape() != [3, 3] {
+        return Err(PyValueError::new_err("material tensors must have shape (3, 3)"));
+    }
+    Ok(std::array::from_fn(|a| std::array::from_fn(|b| e[[a, b]])))
+}
+
+/// Reflection and transmission of a 1D stack of general linear media (dtmm2's magnetic and
+/// optically active materials): D = ε·E + ρ'·H̃, B = ρ·E + μ·H̃ (H̃ = Z0·H).
+///
+/// n_in, n_out: indices of the (non-magnetic, isotropic) covers
+/// layers: list of (eps, mu, rho, rhop, thickness), each tensor a complex (3, 3) array
+/// Returns (R, T), complex arrays (n_wavelengths, 2, 2) in the p/s basis, as `stack_rt`.
+#[pyfunction]
+#[pyo3(signature = (n_in, layers, n_out, wavelengths, beta = 0.0, phi = 0.0))]
+#[allow(clippy::type_complexity)]
+fn stack_rt_general<'py>(
+    py: Python<'py>,
+    n_in: f64,
+    layers: Vec<(PyReadonlyArray2<'py, C>, PyReadonlyArray2<'py, C>, PyReadonlyArray2<'py, C>, PyReadonlyArray2<'py, C>, f64)>,
+    n_out: C,
+    wavelengths: PyReadonlyArray1<'py, f64>,
+    beta: f64,
+    phi: f64,
+) -> PyResult<(Bound<'py, PyArray3<C>>, Bound<'py, PyArray3<C>>)> {
+    use dtmmx_core::medium::{stack_rt_general as rt, Medium};
+    let mut ls = Vec::with_capacity(layers.len());
+    for (e, m, r, rp, d) in &layers {
+        ls.push((Medium { eps: m33(e)?, mu: m33(m)?, rho: m33(r)?, rhop: m33(rp)? }, *d));
+    }
+    let cin = Medium::magnetic(C::new(n_in * n_in, 0.0), C::new(1.0, 0.0));
+    let cout = Medium::magnetic(n_out * n_out, C::new(1.0, 0.0));
+    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();
+    let res: Vec<Option<_>> = py.detach(|| {
+        use rayon::prelude::*;
+        wl.par_iter().map(|&w| rt(&cin, &ls, &cout, w, beta, phi)).collect()
+    });
+    let n = wl.len();
+    let mut r_out = Array3::<C>::zeros((n, 2, 2));
+    let mut t_out = Array3::<C>::zeros((n, 2, 2));
+    for (k, x) in res.into_iter().enumerate() {
+        let (r, t) = x.ok_or_else(|| PyValueError::new_err("singular mode matrix (degenerate medium?)"))?;
+        for i in 0..2 {
+            for j in 0..2 {
+                r_out[[k, i, j]] = r[i][j];
+                t_out[[k, i, j]] = t[i][j];
+            }
+        }
+    }
+    Ok((r_out.into_pyarray(py), t_out.into_pyarray(py)))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -632,7 +685,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(relax_q, m)?)?;
-    m.add_function(wrap_pyfunction!(interface, m)?)?;      
+    m.add_function(wrap_pyfunction!(interface, m)?)?;   
+    m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?;   
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

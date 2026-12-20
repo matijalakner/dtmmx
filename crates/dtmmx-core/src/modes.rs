@@ -16,10 +16,11 @@ pub fn par_perp(v: &[C; 4], phi: f64) -> (C, C) {
     (e_par, e_perp)
 }
 
-/// Eigenvalues (kz) and field matrix F of a medium, sorted as [p+, p-, s+, s-],
-/// each propagating mode normalized to |Sz| = 1.
-pub fn eigensystem(eps: &Epsilon, beta: f64, phi: f64) -> ([C; 4], Mat4) {
-    let d = berreman(eps, beta, phi);
+/// Eigenvalues and sorted, normalized eigenvectors of any Berreman matrix `d`
+/// (columns [p+, p−, s+, s−], |S_z| = 1); `phi` is the plane of incidence, used to name
+/// p and s.
+pub fn eigensystem_of(d: &Mat4, phi: f64) -> ([C; 4], Mat4) {
+    let d = *d;
     let ev = eigvals4(&d);
     let scale = ev.iter().fold(1.0f64, |m, x| m.max(x.norm()));
     let tol = 1e-9 * scale;
@@ -127,6 +128,12 @@ pub fn eigensystem(eps: &Epsilon, beta: f64, phi: f64) -> ([C; 4], Mat4) {
         }
     }
     (alpha, f)
+}
+
+/// Eigenvalues (kz) and field matrix F of a medium, sorted as [p+, p-, s+, s-],
+/// each propagating mode normalized to |Sz| = 1.
+pub fn eigensystem(eps: &Epsilon, beta: f64, phi: f64) -> ([C; 4], Mat4) {
+    eigensystem_of(&berreman(eps, beta, phi), phi)
 }
 
 #[cfg(test)]
