@@ -1,8 +1,8 @@
 //! The analytic multi-defect Ansatz of Čopar & Kos (Sofl Matter 20, 6894 (2024)) for the
 //! in-plane director around an array  of pilars:
-//!
-//!     φ(z) = φ0 + Σ_j k_j arg(z − z_j) + Σ_i μ_i ln(|z − c_i| / R)
-//!
+//!```text
+//! φ(z) = φ0 + Σ_j k_j arg(z − z_j) + Σ_i μ_i ln(|z − c_i| / R)
+//!```
 //! Sources (pillars +1, defects -1, image charges) are grouped into clusters, one per pillar.
 //! A neutral cluster (total winding 0) only contributes a slowly decaying (1/r) phase; it os
 //! summed exactly within `r1` of its pillar and switched off smoothly between `r1` and `r2`
