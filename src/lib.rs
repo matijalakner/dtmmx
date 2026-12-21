@@ -670,6 +670,83 @@ fn stack_rt_general<'py>(
     Ok((r_out.into_pyarray(py), t_out.into_pyarray(py)))
 }
 
+/// Second-harmonic generation in many independent 1D columns (dtmm2's SHG, undepleted,
+/// all reflections of both waves included; no diffraction between columns).
+///
+/// eps_w, eps_2w: complex (P, N, 3, 3) dielectric tensors at ω and 2ω (P columns, N layers)
+/// chi:           real (P, N, 3, 3, 3) χ(2) = 2d in the lab frame, m/V
+/// thickness:     (N,) layer thicknesses, nm
+/// cover_in, cover_out: (n at ω, n at 2ω) of the isotropic covers
+/// jones:         (Ex, Ey) of the incident fundamental; intensity in W/m²
+/// Returns a dict: "fundamental_r", "fundamental_t", "shg_r", "shg_t" (P,) in W/m², and
+/// "shg_field_r", "shg_field_t" (P, 2) transverse SH fields (V/m, Boyd's convention).
+#[pyfunction]
+#[pyo3(signature = (eps_w, eps_2w, chi, thickness, cover_in, cover_out, wavelength, jones, intensity, beta = 0.0, phi = 0.0))]
+#[allow(clippy::too_many_arguments)]
+fn shg_columns<'py>(
+    py: Python<'py>,
+    eps_w: PyReadonlyArray4<'py, C>,
+    eps_2w: PyReadonlyArray4<'py, C>,
+    chi: PyReadonlyArrayDyn<'py, f64>,
+    thickness: PyReadonlyArray1<'py, f64>,
+    cover_in: (f64, f64),
+    cover_out: (f64, f64),
+    wavelength: f64,
+    jones: (C, C),
+    intensity: f64,
+    beta: f64,
+    phi: f64,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    use dtmmx_core::shg::{shg_1d, ShgLayer};
+    let (ew, e2, ch, th) = (eps_w.as_array(), eps_2w.as_array(), chi.as_array(), thickness.as_array());
+    let (p, n, a, b) = ew.dim();
+    if e2.dim() != (p, n, a, b) || (a, b) != (3, 3) || ch.shape() != [p, n, 3, 3, 3] || th.len() != n {
+        return Err(PyValueError::new_err("need eps_w, eps_2w (P, N, 3, 3), chi (P, N, 3, 3, 3), thickness (N,)"));
+    }
+    let columns: Vec<Vec<ShgLayer>> = (0..p)
+        .map(|i| {
+            (0..n)
+                .map(|k| ShgLayer {
+                    eps_w: Epsilon { t: std::array::from_fn(|u| std::array::from_fn(|v| ew[[i, k, u, v]])) },
+                    eps_2w: Epsilon { t: std::array::from_fn(|u| std::array::from_fn(|v| e2[[i, k, u, v]])) },
+                    chi: std::array::from_fn(|u| std::array::from_fn(|v| std::array::from_fn(|w| ch[[i, k, u, v, w]]))),
+                    thickness: th[k],
+                })
+                .collect()
+        })
+        .collect();
+    let (ci1, ci2) = (Epsilon::isotropic(cover_in.0), Epsilon::isotropic(cover_in.1));
+    let (co1, co2) = (Epsilon::isotropic(cover_out.0), Epsilon::isotropic(cover_out.1));
+    let res: Vec<Option<_>> = py.detach(|| {
+        use rayon::prelude::*;
+        columns
+            .par_iter()
+            .map(|ls| shg_1d((&ci1, &ci2), ls, (&co1, &co2), wavelength, beta, phi, [jones.0, jones.1], intensity))
+            .collect()
+    });
+    let mut out = [Vec::with_capacity(p), Vec::with_capacity(p), Vec::with_capacity(p), Vec::with_capacity(p)];
+    let mut fr = Array2::<C>::zeros((p, 2));
+    let mut ft = Array2::<C>::zeros((p, 2));
+    for (i, x) in res.into_iter().enumerate() {
+        let x = x.ok_or_else(|| PyValueError::new_err("shg: singular mode matrix"))?;
+        out[0].push(x.fundamental_r);
+        out[1].push(x.fundamental_t);
+        out[2].push(x.shg_r);
+        out[3].push(x.shg_t);
+        for c in 0..2 {
+            fr[[i, c]] = x.shg_field_r[c];
+            ft[[i, c]] = x.shg_field_t[c];
+        }
+    }
+    let d = pyo3::types::PyDict::new(py);
+    for (name, v) in ["fundamental_r", "fundamental_t", "shg_r", "shg_t"].iter().zip(out) {
+        d.set_item(*name, numpy::ndarray::Array1::from(v).into_pyarray(py))?;
+    }
+    d.set_item("shg_field_r", fr.into_pyarray(py))?;
+    d.set_item("shg_field_t", ft.into_pyarray(py))?;
+    Ok(d)
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -686,7 +763,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(relax_q, m)?)?;
     m.add_function(wrap_pyfunction!(interface, m)?)?;   
-    m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?;   
+    m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?; 
+    m.add_function(wrap_pyfunction!(shg_columns, m)?)?;  
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

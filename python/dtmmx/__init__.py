@@ -4,7 +4,7 @@ The numerical functions live in the compiled module ``dtmmx._core``; this packag
 re-exports them and adds a Python layer for describing samples.
 """
 
-from . import beams, generators, io
+from . import beams, generators, io, nonlinear
 
 from ._core import (
     Dispersion,
@@ -37,6 +37,7 @@ from .beams import aperture, focused_beam, gaussian_beam
 from .generators import cholesteric, cholesteric_droplet, nematic_droplet, sphere_mask
 from .io import load_sample, read_director, read_raw, save_sample
 from .media import chiral_medium, magnetic_medium, stack_rt_general
+from .nonlinear import chi2_uniaxial, shg_image
 
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
@@ -48,4 +49,5 @@ __all__ = [
     "PillarCell",
     "FIVE_CB",
     "aperture", "focused_beam", "gaussian_beam",
+    "chi2_uniaxial", "shg_image",
 ]
