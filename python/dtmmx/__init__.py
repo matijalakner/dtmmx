@@ -31,8 +31,19 @@ from .sample import (
     director_to_q,
     q_to_director,
 )
+from .materials import (
+    FIVE_CB, 
+    IsotropicMaterial, 
+    LCMaterial, 
+    RefractiveIndex, 
+    add_material_dir,
+    as_index, 
+    get_lc, 
+    get_material, 
+    list_presets, 
+    uniaxial_eigenvalues
+)
 from .pillar import PillarCell
-from .materials import FIVE_CB
 from .beams import aperture, focused_beam, gaussian_beam
 from .generators import cholesteric, cholesteric_droplet, nematic_droplet, sphere_mask
 from .io import load_sample, read_director, read_raw, save_sample
