@@ -903,6 +903,80 @@ fn relax_fixed_phase<'py>(
     Ok(d)
 }
 
+/// Builds the XY model from Python arrays: pairs (M, 2) of pillar indices, n dipoles.
+fn xy_model(n: usize, pairs: &PyReadonlyArray2<'_, i64>, m: f64, a: f64, j: f64) -> PyResult<dtmmx_core::xy::XyModel> {
+    let pa = pairs.as_array();
+    if pa.ncols() != 2 && pa.nrows() > 0 {
+        return Err(PyValueError::new_err("pairs must have shape (M, 2)"));
+    }
+    let mut out = Vec::with_capacity(pa.nrows());
+    for row in pa.outer_iter() {
+        let ok = |k: i64| usize::try_from(k).ok().filter(|&k| k < n);
+        match (ok(row[0]), ok(row[1])) {
+            (Some(i), Some(k)) => out.push((i, k)),
+            _ => return Err(PyValueError::new_err(format!("pair ({}, {}) is not between dipoles 0..{n}", row[0], row[1]))),
+        }
+    }
+    Ok(dtmmx_core::xy::XyModel { n, pairs: out, m, a, j })
+}
+
+/// Energy and torque (−dU/dθ) of the XY dipole model (see xy.rs).
+/// theta, h: (N,); pairs: (M, 2) neighbour pairs; flow: (N,) flow angles or None.
+#[pyfunction]
+#[pyo3(signature = (theta, pairs, m, a, j, h, flow = None))]
+#[allow(clippy::too_many_arguments)]
+fn xy_energy_torque<'py>(
+    py: Python<'py>,
+    theta: PyReadonlyArray1<'py, f64>,
+    pairs: PyReadonlyArray2<'py, i64>,
+    m: f64,
+    a: f64,
+    j: f64,
+    h: PyReadonlyArray1<'py, f64>,
+    flow: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<(f64, Bound<'py, numpy::PyArray1<f64>>)> {
+    let th = theta.as_slice()?;
+    let model = xy_model(th.len(), &pairs, m, a, j)?;
+    let (hs, fl) = (h.as_slice()?, flow.as_ref().map(|f| f.as_slice()).transpose()?);
+    if hs.len() != th.len() || fl.is_some_and(|f| f.len() != th.len()) {
+        return Err(PyValueError::new_err("theta, h and flow must have the same length"));
+    }
+    let mut torque = vec![0.0; th.len()];
+    let e = model.energy_torque(th, hs, fl, &mut torque);
+    Ok((e, torque.into_pyarray(py)))
+}
+
+/// Overdamped relaxation of the XY dipole model (see xy.rs). Returns (theta, steps).
+#[pyfunction]
+#[pyo3(signature = (theta, pairs, m, a, j, h, flow = None, dt = 0.02, max_steps = 20000, tol = 1e-6, noise = 0.0, seed = 0))]
+#[allow(clippy::too_many_arguments)]
+fn xy_relax<'py>(
+    py: Python<'py>,
+    theta: PyReadonlyArray1<'py, f64>,
+    pairs: PyReadonlyArray2<'py, i64>,
+    m: f64,
+    a: f64,
+    j: f64,
+    h: PyReadonlyArray1<'py, f64>,
+    flow: Option<PyReadonlyArray1<'py, f64>>,
+    dt: f64,
+    max_steps: usize,
+    tol: f64,
+    noise: f64,
+    seed: u64,
+) -> PyResult<(Bound<'py, numpy::PyArray1<f64>>, usize)> {
+    let mut th = theta.as_slice()?.to_vec();
+    let model = xy_model(th.len(), &pairs, m, a, j)?;
+    let hs = h.as_slice()?.to_vec();
+    let fl = flow.as_ref().map(|f| f.as_slice().map(|s| s.to_vec())).transpose()?;
+    if hs.len() != th.len() || fl.as_ref().is_some_and(|f| f.len() != th.len()) {
+        return Err(PyValueError::new_err("theta, h and flow must have the same length"));
+    }
+    let mut rng = dtmmx_core::xy::Rng::new(seed);
+    let steps = py.detach(|| model.relax(&mut th, &hs, fl.as_deref(), dt, max_steps, tol, noise, &mut rng));
+    Ok((th.into_pyarray(py), steps))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -925,6 +999,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nearest_center, m)?)?;
     m.add_function(wrap_pyfunction!(ansatz_phase, m)?)?;
     m.add_function(wrap_pyfunction!(relax_fixed_phase, m)?)?;
+    m.add_function(wrap_pyfunction!(xy_energy_torque, m)?)?;
+    m.add_function(wrap_pyfunction!(xy_relax, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

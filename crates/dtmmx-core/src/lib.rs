@@ -16,6 +16,7 @@ pub mod relax2d;
 pub mod shg;
 pub mod smatrix;
 pub mod stack;
+pub mod xy;
 
 pub use material::{berreman, Epsilon};
 pub use num_complex::Complex64 as C;

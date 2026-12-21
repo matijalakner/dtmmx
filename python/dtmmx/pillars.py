@@ -28,6 +28,16 @@ from . import _core
 from .materials import get_lc, get_material
 
 TWO_PI = 2 * np.pi
+#: constants of the elastic-dipole (XY) model; every PillarArray gets its own copy in `.xy`
+#: U = J Σ_pairs (θi − θj)² − A Σ cos(m θ) − h Σ cos(θ − θflow)
+XY_DEFAULTS = dict(
+    A=0.5, J=1.0,                       # pinning to the m lattice directions, neighbour coupling
+    dt=0.02, max_steps=20000, tol=1e-6, # Euler step, step limit, torque at which to stop
+    flow_factor=1.5,                    # default flow h = flow_factor·m²·A (reversal needs h > m²A)
+    jitter=0.05,                        # random kick (rad) before a flow is applied
+    front_step_fraction=0.5,            # a sliding droplet's front advances this many pitches per stage
+    steps_per_front=200,                # relaxation steps per stage
+)
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +206,7 @@ class PillarArray:
         self.occupancy = np.ones(n, dtype=int) if self.has_inplane else np.zeros(n, dtype=int)
         self.Q = None
         self.free_energy = None
+        self.xy = dict(XY_DEFAULTS)
         self._layout()
 
     @classmethod
@@ -278,6 +289,7 @@ class PillarArray:
             self._L = None
         self._hx, self._hy = hx, hy
         self._grid = None
+        self._pairs = {}
 
     def _build_grid(self):
         """Pillar mask, nearest pillar and the angle of the wall normal on the grid (lazy)."""
@@ -328,6 +340,11 @@ class PillarArray:
     def neighbor_pairs(self, periodic: Optional[bool] = None) -> np.ndarray:
         """Nearest-neighbour pairs (M, 2), i < j, at distance pitch."""
         periodic = self.periodic if periodic is None else periodic
+        if periodic not in self._pairs:
+            self._pairs[periodic] = self._find_pairs(periodic)
+        return self._pairs[periodic].copy()
+
+    def _find_pairs(self, periodic):
         p = self._pos
         d = p[:, None, :] - p[None, :, :]
         if periodic and self.lattice != "custom":
@@ -546,6 +563,134 @@ class PillarArray:
             raise RuntimeError("call relax_q() first")
         U, V = self.Q
         return 0.5 * np.arctan2(V, U), np.hypot(U, V)
+
+    # ------------------------------------------------- the elastic-dipole (XY) model
+    def _xy(self, name, value=None):
+        return self.xy[name] if value is None else value
+
+    def _flow_angles(self, flow):
+        """Flow given as a clock hour, per-pillar clock angles or a function of the positions
+        -> the angle every dipole is pulled towards (the defect sits upstream: + π)."""
+        if callable(flow):
+            fa = flow(self._pos)
+        elif np.ndim(flow) == 0:
+            fa = np.full(self.n_pillars, float(clock_to_angle(flow)))
+        else:
+            fa = np.asarray(flow, float)
+        return fa + np.pi
+
+    def xy_energy_and_torque(self, theta, A=None, J=None, h=0.0, theta_flow=None, pairs=None):
+        """Energy U and torque −∂U/∂θ of the XY model (see XY_DEFAULTS)."""
+        if pairs is None:
+            pairs = self.neighbor_pairs()
+        h = np.broadcast_to(np.asarray(h, float), (self.n_pillars,)).copy()
+        flow = None if theta_flow is None or not np.any(h) else np.asarray(theta_flow, float)
+        return _core.xy_energy_torque(np.asarray(theta, float), pairs.astype(np.int64), float(self.m_fold),
+                                      float(self._xy("A", A)), float(self._xy("J", J)), h, flow)
+
+    def xy_relax(self, A=None, J=None, h=0.0, flow=None, dt=None, max_steps=None, tol=None,
+                 noise=0.0, periodic=None, rng=None):
+        """Overdamped XY dynamics of the dipoles. flow: clock hour, per-pillar angles or a
+        function of the positions; h: its strength (number or per pillar); dipoles prefer to
+        point along the flow. noise > 0 adds thermal noise (seeded by rng)."""
+        if periodic is None:
+            periodic = self.lattice != "custom"
+        pairs = self.neighbor_pairs(periodic).astype(np.int64)
+        h = np.broadcast_to(np.asarray(h, float), (self.n_pillars,)).copy()
+        th_flow = self._flow_angles(flow) if flow is not None and np.any(h) else None
+        seed = int(np.random.default_rng(rng).integers(2 ** 63)) if noise else 0
+        theta, steps = _core.xy_relax(self.theta.astype(float), pairs, float(self.m_fold),
+                                      float(self._xy("A", A)), float(self._xy("J", J)), h, th_flow,
+                                      float(self._xy("dt", dt)), int(self._xy("max_steps", max_steps)),
+                                      float(self._xy("tol", tol)), float(noise), seed)
+        self.theta = theta
+        self.xy_steps = steps
+        return self
+
+    def _kick(self, jitter, rng):
+        if jitter:
+            self.theta = self.theta + np.random.default_rng(rng).normal(0, jitter, self.n_pillars)
+
+    def erase(self, A=None, rng=None, **kw):
+        """Heat to isotropic and cool back (N–I–N): random dipoles, then a quench."""
+        self.set_random(rng)
+        self.signature[:] = 1
+        self.occupancy[:] = 1
+        return self.xy_relax(A=A, **kw)
+
+    def slide_droplet(self, towards_clock, h=None, A=None, jitter=None, front=True,
+                      droplet_radius=None, front_step=None, steps_per_front=None, **kw):
+        """A droplet (radius droplet_radius, default the lattice size) slides towards
+        `towards_clock`; under it the flow aligns the dipoles. Turning a dipole sideways needs
+        h > ~m·A, reversing it h > m²·A (default h = flow_factor·m²·A). Afterwards the flow
+        stops and the lattice relaxes. front=False applies the flow everywhere at once."""
+        A = self._xy("A", A)
+        if h is None:
+            h = self._xy("flow_factor") * self.m_fold ** 2 * A
+        kw.setdefault("periodic", False)
+        self._kick(self._xy("jitter", jitter), kw.get("rng"))
+        if front:
+            p = self._pos
+            c0 = p.mean(0)
+            L = np.ptp(p, axis=0).max() + self.pitch
+            R = L if droplet_radius is None else droplet_radius
+            step = self._xy("front_step_fraction") * self.pitch if front_step is None else front_step
+            u = clock_unit(clock_to_angle(towards_clock))
+            kw_f = {**kw, "max_steps": self._xy("steps_per_front", steps_per_front)}
+            for t in np.arange(0.0, 2 * R + L + step, step):
+                under = np.hypot(*(p - (c0 - u * (R + L / 2) + u * t)).T) < R
+                if under.any():
+                    self.xy_relax(A=A, h=h * under, flow=towards_clock, **kw_f)
+        else:
+            self.xy_relax(A=A, h=h, flow=towards_clock, **kw)
+        return self.xy_relax(A=A, h=0.0, **kw)
+
+    def radial_flow(self, center=None, outward=True, h=None, A=None, jitter=None, **kw):
+        """Droplet impact (outward) or suction (inward) around `center` (µm, default the middle)."""
+        A = self._xy("A", A)
+        if h is None:
+            h = self._xy("flow_factor") * self.m_fold ** 2 * A
+        kw.setdefault("periodic", False)
+        self._kick(self._xy("jitter", jitter), kw.get("rng"))
+        c = self._pos.mean(0) if center is None else np.asarray(center)
+
+        def f(p):
+            d = p - c
+            return np.arctan2(d[:, 0], d[:, 1]) + (0 if outward else np.pi)
+
+        self.xy_relax(A=A, h=h, flow=f, **kw)
+        return self.xy_relax(A=A, h=0.0, **kw)
+
+    def orientation_histogram(self):
+        """Clock hours of the m lattice directions and the fraction of dipoles along each."""
+        idx = self.orientation_index()[self.occupancy > 0]
+        counts = np.bincount(idx, minlength=self.m_fold)
+        hours = angle_to_clock(np.arange(self.m_fold) * TWO_PI / self.m_fold)
+        return hours, counts / max(counts.sum(), 1)
+
+    def occupancy_fractions(self):
+        c = np.bincount(self.occupancy, minlength=3)[:3]
+        return dict(vacancy=c[0] / c.sum(), single=c[1] / c.sum(), double=c[2] / c.sum())
+
+    def cluster_sizes(self, periodic=None):
+        """Sizes of the domains of equally oriented neighbouring dipoles, largest first."""
+        idx = self.orientation_index()
+        parent = np.arange(self.n_pillars)
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        if periodic is None:
+            periodic = self.lattice != "custom"
+        for i, j in self.neighbor_pairs(periodic):
+            if idx[i] == idx[j]:
+                parent[find(i)] = find(j)
+        roots = np.array([find(i) for i in range(self.n_pillars)])
+        c = np.bincount(roots)
+        return np.sort(c[c > 0])[::-1]
 
     def summary(self) -> str:
         return "\n".join([
