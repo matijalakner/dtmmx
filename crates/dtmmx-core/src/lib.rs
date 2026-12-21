@@ -5,6 +5,7 @@ pub mod dispersion;
 pub mod eig;
 pub mod interface;
 pub mod jones;
+pub mod lattice;
 pub mod material;
 pub mod medium;
 pub mod modes;

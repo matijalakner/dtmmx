@@ -44,6 +44,7 @@ from .materials import (
     uniaxial_eigenvalues
 )
 from .pillar import PillarCell
+from .pillars import Anchoring, PillarArray, angle_to_clock, clock_to_angle, wrap
 from .beams import aperture, focused_beam, gaussian_beam
 from .generators import cholesteric, cholesteric_droplet, nematic_droplet, sphere_mask
 from .io import load_sample, read_director, read_raw, save_sample

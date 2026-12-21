@@ -797,6 +797,29 @@ fn output_many<'py>(
     Ok(out.into_pyarray(py))
 }
 
+/// Nearest centre for every grid point (x[j], y[i]) and the displacement (dx, dy) from it,
+/// with periodic images if `period` = (Lx, Ly) is given.
+/// x: (nx,), y: (ny,), centers: (n, 2). Returns (index, dx, dy), each (ny, nx).
+#[pyfunction]
+#[pyo3(signature = (x, y, centers, period = None))]
+fn nearest_center<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray1<'py, f64>,
+    y: PyReadonlyArray1<'py, f64>,
+    centers: PyReadonlyArray2<'py, f64>,
+    period: Option<(f64, f64)>,
+) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+    let c = centers.as_array();
+    if c.ncols() != 2 || c.nrows() == 0 {
+        return Err(PyValueError::new_err("centers must have shape (n, 2) with n > 0"));
+    }
+    let pts: Vec<[f64; 2]> = c.outer_iter().map(|r| [r[0], r[1]]).collect();
+    let (xs, ys) = (x.as_slice()?.to_vec(), y.as_slice()?.to_vec());
+    let per = period.map(|(lx, ly)| [lx, ly]);
+    let (idx, dx, dy) = py.detach(|| dtmmx_core::lattice::nearest_center(&xs, &ys, &pts, per));
+    Ok((idx.mapv(|k| k as i64).into_pyarray(py), dx.into_pyarray(py), dy.into_pyarray(py)))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -816,6 +839,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?; 
     m.add_function(wrap_pyfunction!(shg_columns, m)?)?;  
     m.add_function(wrap_pyfunction!(output_many, m)?)?;
+    m.add_function(wrap_pyfunction!(nearest_center, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
