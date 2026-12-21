@@ -182,3 +182,4 @@ GitHub Actions runs both on every push, on Linux, macOS and Windows
   Opt. Express 33, 32955 (2025)
 - R. W. Boyd, Nonlinear Optics (Academic Press)
 - dtmm: https://github.com/IJSComplexMatter/dtmm
+- dtmm2: https://github.com/Andrej5elin/dtmm2

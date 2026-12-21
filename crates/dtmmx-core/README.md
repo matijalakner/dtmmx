@@ -143,3 +143,4 @@ Use `--release`: some relaxation tests take tens of seconds in debug builds.
 - D. W. Berreman, J. Opt. Soc. Am. 62, 502 (1972): the 4×4 method
 - R. W. Boyd, Nonlinear Optics (Academic Press): SHG conventions
 - dtmm: https://github.com/IJSComplexMatter/dtmm
+- dtmm2: https://github.com/Andrej5elin/dtmm2
