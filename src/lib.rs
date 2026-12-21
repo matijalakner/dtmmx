@@ -820,6 +820,49 @@ fn nearest_center<'py>(
     Ok((idx.mapv(|k| k as i64).into_pyarray(py), dx.into_pyarray(py), dy.into_pyarray(py)))
 }
 
+/// Phase of the Čopar–Kos Ansatz at `points` (complex x + iy, any 1D array).
+/// sources, charges, owner: position, winding number and cluster index of every source;
+/// centers: the cluster centres (pillars, with their periodic images). Neutral clusters are
+/// summed exactly within r1 of their centre and tapered off between r1 and r2.
+/// mu (optional, one per cluster): spiral charges, adding mu·ln(|z − c| / radius).
+#[pyfunction]
+#[pyo3(signature = (points, sources, charges, owner, centers, phi0, r1, r2, mu = None, radius = 1.0))]
+#[allow(clippy::too_many_arguments)]
+fn ansatz_phase<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray1<'py, C>,
+    sources: PyReadonlyArray1<'py, C>,
+    charges: PyReadonlyArray1<'py, f64>,
+    owner: PyReadonlyArray1<'py, i64>,
+    centers: PyReadonlyArray1<'py, C>,
+    phi0: f64,
+    r1: f64,
+    r2: f64,
+    mu: Option<PyReadonlyArray1<'py, f64>>,
+    radius: f64,
+) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+    use dtmmx_core::ansatz::{phase, Cluster};
+    let (zs, ks, own, zc) = (sources.as_slice()?, charges.as_slice()?, owner.as_slice()?, centers.as_slice()?);
+    if ks.len() != zs.len() || own.len() != zs.len() {
+        return Err(PyValueError::new_err("sources, charges and owner must have the same length"));
+    }
+    let mut groups: Vec<Vec<(C, f64)>> = vec![Vec::new(); zc.len()];
+    for ((&z, &k), &o) in zs.iter().zip(ks).zip(own) {
+        let o = usize::try_from(o).ok().filter(|&o| o < zc.len())
+            .ok_or_else(|| PyValueError::new_err(format!("owner {o} is not a cluster index")))?;
+        groups[o].push((z, k));
+    }
+    let clusters: Vec<Cluster> = zc.iter().zip(groups).map(|(&c, g)| Cluster::new(c, g)).collect();
+    let mu = match &mu {
+        Some(m) if m.len()? != zc.len() => return Err(PyValueError::new_err("need one mu per cluster")),
+        Some(m) => Some(m.as_slice()?.to_vec()),
+        None => None,
+    };
+    let pts = points.as_slice()?.to_vec();
+    let out = py.detach(|| phase(&pts, &clusters, phi0, r1, r2, mu.as_deref().map(|m| (m, radius))));
+    Ok(out.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -840,6 +883,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shg_columns, m)?)?;  
     m.add_function(wrap_pyfunction!(output_many, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_center, m)?)?;
+    m.add_function(wrap_pyfunction!(ansatz_phase, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

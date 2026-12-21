@@ -1,3 +1,4 @@
+pub mod ansatz;
 pub mod color;
 pub mod diffraction;
 pub mod director;

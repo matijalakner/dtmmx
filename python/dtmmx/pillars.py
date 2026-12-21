@@ -133,7 +133,10 @@ class PillarArray:
     2D model: s0 (order parameter), xi (correlation length, default pitch/20), grid_step
     (default xi/1.5), margin (free border of a non-periodic array, default pitch/2),
     periodic (periodic box: needed for FFT optics without edge artefacts),
-    defect_distance (pillar centre to defect, default radius + 0.3 gap).
+    defect_distance (pillar centre to defect, default radius + 0.3 gap),
+    Ansatz: image_range (pitches within which a defect gets an image charge in a pillar),
+    taper (r1, r2 in pitches: neutral clusters exact within r1, off beyond r2),
+    spiral_regularization (weight keeping the spiral charges small).
     """
     pillar_diameter: float = 40.0
     pillar_height: float = 30.0
@@ -156,6 +159,9 @@ class PillarArray:
     margin: Optional[float] = None
     periodic: bool = False
     defect_distance: Optional[float] = None
+    image_range: float = 1.6
+    taper: tuple = (2.0, 3.5)
+    spiral_regularization: float = 0.05
 
     def __post_init__(self):
         if self.positions is not None:
@@ -388,6 +394,97 @@ class PillarArray:
                 al = np.deg2rad(a.azimuth)
                 H += a.strength * self.s0 * np.array([np.cos(2 * al), np.sin(2 * al)])
         return H
+
+    # ------------------------------------------------- the Ansatz
+    def _shifts(self):
+        """Periodic images of the box needed to cover the taper (just 0 if not periodic)."""
+        if not self.periodic:
+            return np.zeros(1, complex)
+        Lx, Ly = self._L
+        mx = int(np.ceil(self.taper[1] * self.pitch / Lx))
+        my = int(np.ceil(self.taper[1] * self.pitch / Ly))
+        return np.array([a * Lx + 1j * b * Ly for a in range(-mx, mx + 1) for b in range(-my, my + 1)])
+
+    def _sources(self, images=True):
+        """Winding sources grouped into clusters, one per pillar (and per periodic image).
+
+        Every pillar is a +1 source, every defect a −1 source owned by its pillar. With
+        `images`, a defect within image_range pitches of a pillar gets a −1 image charge
+        inside that pillar (at the inversion point R²/conj(dz)) and a +1 at its centre, so
+        the field stays radial on the wall. Returns z, k, owner (cluster index), centres."""
+        zp = self._pos @ np.array([1, 1j])
+        zd, own = self.defect_positions()
+        zd = zd @ np.array([1, 1j])
+        if len(zd):                     # the defect next to its own pillar, not across the box
+            zd = zp[own] + self._mi(zd - zp[own])
+        z, k, owner = [zp, zd], [np.ones(len(zp)), -np.ones(len(zd))], [np.arange(len(zp)), own]
+        if images and len(zd):
+            R = self.radius
+            dz = self._mi(zd[None, :] - zp[:, None])
+            j, d = np.nonzero(np.abs(dz) < self.image_range * self.pitch)
+            z += [zp[j] + R ** 2 / np.conj(dz[j, d]), zp[j]]
+            k += [-np.ones(len(j)), np.ones(len(j))]
+            owner += [own[d], own[d]]
+        z, k, owner = np.concatenate(z), np.concatenate(k), np.concatenate(owner)
+        S = self._shifts()
+        if len(S) > 1:                  # periodic: explicit copies of every cluster
+            n = self.n_pillars
+            z = np.concatenate([z + s for s in S])
+            k = np.tile(k, len(S))
+            owner = np.concatenate([owner + t * n for t in range(len(S))])
+            zp = np.concatenate([zp + s for s in S])
+        return z, k, owner, zp
+
+    def _phase(self, Z, phi0, images=True, mu=None):
+        """The Ansatz phase at the complex points Z (any shape); mu: spiral charges per pillar."""
+        zs, ks, owner, zc = self._sources(images)
+        r1, r2 = self.taper[0] * self.pitch, self.taper[1] * self.pitch
+        Z = np.asarray(Z, complex)
+        mu_c = None if mu is None else np.tile(np.asarray(mu, float), len(zc) // len(mu))
+        phi = _core.ansatz_phase(Z.ravel(), zs.astype(complex), ks.astype(float), owner.astype(np.int64),
+                                 zc.astype(complex), float(phi0), r1, r2, mu_c, self.radius)
+        return phi.reshape(Z.shape)
+
+    def spiral_charges(self, phi0, images=True, n_circle=48):
+        """Spiral charges μ of the pillars, so that on average around each pillar the director
+        meets the wall anchoring with the pillar's signature. Least squares with Σμ = 0 and a
+        small regularisation (spiral_regularization)."""
+        zp = self._pos @ np.array([1, 1j])
+        R, n = self.radius, len(zp)
+        a = np.exp(1j * np.linspace(0, TWO_PI, n_circle, endpoint=False))
+        Z = zp[:, None] + R * a[None, :]                      # n_circle points on every wall
+        ph = self._phase(Z, phi0, images) - np.angle(Z - zp[:, None])
+        psi = self._wall_offset + np.where(self.signature > 0, 0.0, np.pi)
+        rhs = wrap(psi - np.angle(np.mean(np.exp(1j * ph), axis=1)))
+        A = np.zeros((n, n))                                  # A[i, j]: mean of ln(|z - c_j|/R) on wall i
+        for s in self._shifts():
+            L = np.log(np.abs(Z[:, :, None] - (zp[None, None, :] + s)) / R).mean(1)
+            if s == 0:
+                np.fill_diagonal(L, 0.0)                      # ln(R/R) = 0 on its own wall
+            A += L
+        M = np.vstack([A, 10.0 * np.ones((1, n)), np.sqrt(self.spiral_regularization) * np.eye(n)])
+        mu, *_ = np.linalg.lstsq(M, np.concatenate([rhs, [0.0], np.zeros(n)]), rcond=None)
+        return mu
+
+    def default_phi0(self):
+        """Far-field director angle: the aligning field's easy axis if there are no defects,
+        else the mean dipole direction."""
+        H = self.aligning_field()
+        if np.hypot(*H) > 0 and not np.any(self.occupancy):
+            return 0.5 * np.arctan2(H[1], H[0])
+        sel = self.occupancy > 0
+        if np.any(sel):
+            d = clock_unit(self.dipole_angle()[sel]).mean(0)
+            if np.hypot(*d) > 1e-6:
+                return np.arctan2(d[1], d[0])
+        return 0.0
+
+    def ansatz_director(self, phi0=None, images=True):
+        """In-plane director angle (from +x) of the Ansatz on the grid, and the spiral charges."""
+        phi0 = self.default_phi0() if phi0 is None else phi0
+        Z = self._x[None, :] + 1j * self._y[:, None]
+        mu = self.spiral_charges(phi0, images)
+        return self._phase(Z, phi0, images, mu), mu
 
     def summary(self) -> str:
         return "\n".join([
