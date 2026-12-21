@@ -3,7 +3,9 @@
 //! The director angle is written as φ = φa + ψ, with φa the Ansatz (which carries all the
 //! defects) and ψ a smooth, single-valued correction. Minimising the one-constant energy
 //!
-//!     E(ψ) = c2/2 Σ_edges w (ψ_j − ψ_i + g_ij)² − h Σ_free cos 2(φa + ψ − α)
+//!```text
+//!    E(ψ) = c2/2 Σ_edges w (ψ_j − ψ_i + g_ij)² − h Σ_free cos 2(φa + ψ − α)
+//!```
 //!
 //! (g_ij = wrapped Ansatz difference along the grid edge i→j, w = (ξ/h)² of that direction,
 //! c2 = 4 s0², h = |H| s0) with ψ fixed on the pillars cannot create, move or remove a defect.
