@@ -12,6 +12,7 @@ pub mod medium;
 pub mod modes;
 pub mod reflection;
 pub mod relax;
+pub mod relax2d;
 pub mod shg;
 pub mod smatrix;
 pub mod stack;

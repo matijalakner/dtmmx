@@ -863,6 +863,46 @@ fn ansatz_phase<'py>(
     Ok(out.into_pyarray(py))
 }
 
+/// Fixed-topology relaxation of the in-plane director angle φ = φa + ψ (see relax2d.rs).
+/// phi_a: Ansatz (ny, nx); fixed: nodes where ψ is held (the pillars); psi0: ψ there (and the
+/// starting guess elsewhere); wx, wy: edge weights (ξ/hx)², (ξ/hy)²; c2 = 4 s0²;
+/// h = |H|·s0 and alpha: strength and easy axis of the aligning field.
+/// Returns a dict: psi (ny, nx), newton_steps, cg_iterations, gradient_energy.
+#[pyfunction]
+#[pyo3(signature = (phi_a, fixed, psi0, wx, wy, periodic, c2, h = 0.0, alpha = 0.0, max_newton = 40, tol = 1e-9))]
+#[allow(clippy::too_many_arguments)]
+fn relax_fixed_phase<'py>(
+    py: Python<'py>,
+    phi_a: PyReadonlyArray2<'py, f64>,
+    fixed: PyReadonlyArray2<'py, bool>,
+    psi0: PyReadonlyArray2<'py, f64>,
+    wx: f64,
+    wy: f64,
+    periodic: bool,
+    c2: f64,
+    h: f64,
+    alpha: f64,
+    max_newton: usize,
+    tol: f64,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    use dtmmx_core::relax2d::{relax_fixed, Grid};
+    let (ny, nx) = phi_a.as_array().dim();
+    if fixed.as_array().dim() != (ny, nx) || psi0.as_array().dim() != (ny, nx) {
+        return Err(PyValueError::new_err("phi_a, fixed and psi0 must have the same shape"));
+    }
+    let flat = |a: numpy::ndarray::ArrayView2<f64>| a.iter().copied().collect::<Vec<f64>>();
+    let (pa, p0) = (flat(phi_a.as_array()), flat(psi0.as_array()));
+    let fx: Vec<bool> = fixed.as_array().iter().copied().collect();
+    let grid = Grid { ny, nx, wx, wy, periodic };
+    let r = py.detach(|| relax_fixed(&grid, &pa, &fx, &p0, c2, h, alpha, max_newton, tol));
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("psi", Array2::from_shape_vec((ny, nx), r.psi).unwrap().into_pyarray(py))?;
+    d.set_item("newton_steps", r.newton_steps)?;
+    d.set_item("cg_iterations", r.cg_iterations)?;
+    d.set_item("gradient_energy", r.gradient_energy)?;
+    Ok(d)
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -884,6 +924,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(output_many, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_center, m)?)?;
     m.add_function(wrap_pyfunction!(ansatz_phase, m)?)?;
+    m.add_function(wrap_pyfunction!(relax_fixed_phase, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())

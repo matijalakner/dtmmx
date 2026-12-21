@@ -195,6 +195,7 @@ class PillarArray:
         self.signature = np.ones(n, dtype=int)
         self.occupancy = np.ones(n, dtype=int) if self.has_inplane else np.zeros(n, dtype=int)
         self.Q = None
+        self.free_energy = None
         self._layout()
 
     @classmethod
@@ -485,6 +486,66 @@ class PillarArray:
         Z = self._x[None, :] + 1j * self._y[:, None]
         mu = self.spiral_charges(phi0, images)
         return self._phase(Z, phi0, images, mu), mu
+
+    # ------------------------------------------------- relaxation of the 2D director
+    def relax_q(self, phi_init=None, mode="fixed", verbose=False):
+        """Relax the in-plane director; the result is stored as the 2D Q tensor (u, v) = s·(cos 2φ, sin 2φ).
+
+        mode "fixed": relaxation at fixed defect positions. The director is the Ansatz plus a
+            smooth single-valued correction, so no defect is created, moved or split and the
+            prescribed dipole state (positions, signatures, vacancies) is kept exactly. One-constant
+            Frank energy, strong anchoring on the pillar walls, aligning field of uniformly planar
+            surfaces. (The "relaxation from the idealised positions" of Kara et al. 2025.)
+        mode "ldg": free 2D Landau–de Gennes relaxation (Lesson 44).
+        """
+        if not self.has_inplane:
+            raise RuntimeError("no planar surface: the director is vertical, nothing to relax")
+        if phi_init is None:
+            phi_init, _ = self.ansatz_director()
+        if mode == "fixed":
+            return self._relax_fixed(phi_init, verbose)
+        if mode == "ldg":
+            raise NotImplementedError("the free Landau-de Gennes mode comes in Lesson 44")
+        raise ValueError("mode must be 'fixed' or 'ldg'")
+
+    def _relax_fixed(self, phi_a, verbose=False):
+        mask = self._mask
+        wall = self._wall_angle + self._wall_offset
+        # on the pillars ψ makes φa + ψ equal the wall anchoring, mod π (a nematic)
+        psi0 = np.where(mask, (wall - phi_a + np.pi / 2) % np.pi - np.pi / 2, 0.0)                          
+        H = self.aligning_field()
+        hmag = float(np.hypot(*H))
+        alpha = 0.5 * np.arctan2(H[1], H[0]) if hmag > 0 else 0.0
+        c2 = 4 * self.s0 ** 2
+        r = _core.relax_fixed_phase(phi_a, mask, psi0, (self.xi / self._hx) ** 2, (self.xi / self._hy) ** 2,
+                                    bool(self.periodic), c2, hmag * self.s0, alpha)
+        psi = r["psi"]
+        phi = np.where(mask, wall, phi_a + psi)
+        # order parameter s0, reduced inside the defect cores (radius xi)
+        s = np.full(self.shape, self.s0)
+        if np.any(self.occupancy):
+            Z = self._x[None, :] + 1j * self._y[:, None]
+            for xd, yd in self.defect_positions()[0]:
+                rr = np.abs(self._mi(Z - (xd + 1j * yd)))
+                s = np.minimum(s, self.s0 * np.clip(rr / self.xi, 0, 1))
+        s = np.where(mask, self.s0, s)
+        # energy in the units of the Landau-de Gennes model: bulk at s0 + gradient + field
+        free = ~mask
+        E = (r["gradient_energy"] - self.s0 ** 4 * np.count_nonzero(free)
+             - hmag * self.s0 * np.sum(np.cos(2 * (phi_a + psi - alpha))[free]))
+        if verbose:
+            print(f"fixed-topology relaxation: {r['newton_steps']} Newton step(s), "
+                  f"{r['cg_iterations']} CG iterations, E = {E:.3f}")
+        self.Q = (s * np.cos(2 * phi), s * np.sin(2 * phi))
+        self.free_energy = E * self._hx * self._hy
+        return self.Q
+
+    def director_angle(self):
+        """In-plane director angle (mod π) and scalar order s from Q."""
+        if self.Q is None:
+            raise RuntimeError("call relax_q() first")
+        U, V = self.Q
+        return 0.5 * np.arctan2(V, U), np.hypot(U, V)
 
     def summary(self) -> str:
         return "\n".join([
