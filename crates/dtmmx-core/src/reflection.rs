@@ -2,7 +2,7 @@
 //! and comes back up through the sample (single pass each way; reflections at the
 //! internal interfaces and at the top are neglected).
 
-use crate::diffraction::{fft2, fft_k, mean_epsilon, propagate_stack};
+use crate::diffraction::{fft2, fft_k, mean_epsilon, propagate_stack, propagate_stack_many};
 use crate::modes::eigensystem;
 use crate::smatrix::SMatrix;
 use crate::stack::{inv2, Mat2};
@@ -95,7 +95,7 @@ pub fn reflect_sample(
     phi0: f64,
     betamax: f64,
 ) -> bool {
-        let down: Vec<&Array2<Epsilon>> = layers.iter().collect();
+    let down: Vec<&Array2<Epsilon>> = layers.iter().collect();
     let up: Vec<&Array2<Epsilon>> = layers.iter().rev().collect();
     if !propagate_stack(field, pixelsize, wavelength, &down, dz, beta0, phi0, true, betamax) {
         return false;
@@ -110,6 +110,28 @@ pub fn reflect_sample(
     true
 }
 
+/// `reflect_sample` for many fields at once (shared diffraction metrices, parallel).
+#[allow(clippy::too_many_arguments)]
+pub fn reflect_sample_many(
+    fields: &mut [Array3<C>],
+    pixelsize: f64,
+    wavelength: f64,
+    layers: &[Array2<Epsilon>],
+    dz: f64,
+    mirror: &Epsilon,
+    beta0: &[f64],
+    phi0: &[f64],
+    betamax: f64,
+) -> bool {
+    use rayon::prelude::*;
+    let down: Vec<&Array2<Epsilon>> = layers.iter().collect();
+    let up: Vec<&Array2<Epsilon>> = layers.iter().rev().collect();
+    let Some(bottom) = layers.last() else { return false };
+    let medium = mean_epsilon(bottom);
+    propagate_stack_many(fields, pixelsize, wavelength, &down, dz, beta0, phi0, true, betamax)
+        && fields.par_iter_mut().all(|f| reflect_at_mirror(f, pixelsize, wavelength, &medium, mirror, betamax))
+        && propagate_stack_many(fields, pixelsize, wavelength, &up, dz, beta0, phi0, false, betamax)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

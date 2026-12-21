@@ -360,6 +360,61 @@ pub fn propagate_stack(
     true
 }
 
+/// Like `propagate_stack`, for many fields at once (e.g. the directions of a condenser):
+/// the diffraction matrices of each effective medium are computed once and shared, and
+/// the fields are propagated in parallel. `beta0[i]`, `phi0[i]`, belong to `fields[i]`.
+#[allow(clippy::too_many_arguments)]
+pub fn propagate_stack_many(
+    fields: &mut [Array3<C>],
+    pixelsize: f64,
+    wavelength: f64,
+    layers: &[&Array2<Epsilon>],
+    dz: f64,
+    beta0: &[f64],
+    phi0: &[f64],
+    forward: bool,
+    betamax: f64,
+) -> bool {
+    use rayon::prelude::*;
+    let Some(first) = fields.first() else { return true };
+    let (_, ny, nx) = first.dim();
+    // one entry per DIFFERENT effective medium; `which[layer]` says which entry it uses
+    let mut grids: Vec<(Epsilon, Vec<[[C; 2]; 2]>)> = Vec::new();
+    let mut which = Vec::with_capacity(layers.len());
+    for eps in layers {
+        let eff = mean_epsilon(eps);
+        let pos = match grids.iter().position(|(e, _)| *e == eff) {
+            Some(p) => p,
+            None => {
+                let Some(g) = diffraction_grid(ny, nx, pixelsize, wavelength, &eff, dz / 2.0, forward, betamax) else { 
+                    return false; 
+                };
+                grids.push((eff, g));
+                grids.len() - 1
+            }
+        };
+        which.push(pos);
+    }
+    
+    fields
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, field)| {
+            for (eps, &w) in layers.iter().zip(&which) {
+                let (eff, half) = (&grids[w].0, &grids[w].1);
+                apply_in_fourier_space(field, half);
+                if !local_correction(field, wavelength, eps, eff, dz, beta0[i], phi0[i], forward) {
+                    return false;
+                }
+                apply_in_fourier_space(field, half);
+            }
+            true
+        })
+        .collect::<Vec<bool>>()
+        .into_iter()
+        .all(|ok| ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +680,26 @@ mod inhomogeneous_tests {
         let (e8, e16, e32) = (err(8), err(16), err(32));
         println!("errors: 8 steps {:.2e}, 16 steps {:.2e}, 32 steps {:.2e}", e8, e16, e32);
         assert!(e8 / e16 > 3.0 && e16 / e32 > 3.0);
+    }
+
+    #[test]
+    fn many_fields_at_once_equal_one_by_one() {
+        let (n, d, wl, dz) = (16, 100.0, 550.0, 500.0);
+        let lc = |t: f64| Epsilon::from_principal([C::new(2.25, 0.0), C::new(2.25, 0.0), C::new(2.89, 0.0)], 0.0, t, 0.3);
+        let a = Array2::from_shape_fn((n, n), |(_, j)| if j < n / 2 { lc(0.2) } else { lc(1.2) });
+        let b = Array2::from_elem((n, n), lc(0.7));
+        let layers = [&a, &b, &a];
+        let (betas, phis) = ([0.0, 0.1, 0.15], [0.0, 0.5, 2.0]);
+        let make = |s: usize| Array3::from_shape_fn((2, n, n), |(k, i, j)| C::new(((i + 2 * j + k + s) as f64).sin(), 0.3 * k as f64));
+        let mut many: Vec<Array3<C>> = (0..3).map(make).collect();
+        assert!(propagate_stack_many(&mut many, d, wl, &layers, dz, &betas, &phis, true, DEFAULT_BETAMAX));
+        for i in 0..3 {
+            let mut one = make(i);
+            assert!(propagate_stack(&mut one, d, wl, &layers, dz, betas[i], phis[i], true, DEFAULT_BETAMAX));
+            for (x, y) in one.iter().zip(many[i].iter()) {
+                assert!((x - y).norm() < 1e-12);
+            }
+        }
     }
 }
 

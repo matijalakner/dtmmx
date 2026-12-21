@@ -115,11 +115,21 @@ class Imaging:
         total = np.zeros(self.shape)
         dirs = illumination_directions(self.shape, self.pixelsize, wavelength,
                                     na_condenser, max_directions)
-        for beta, phi, kx, ky in dirs:
-            field_in = tilted_wave(self.shape, self.pixelsize, kx, ky, polarizer)
-            out = self.output(field_in, wavelength, beta, phi)
+        fields = [tilted_wave(self.shape, self.pixelsize, kx, ky, polarizer) for _, _, kx, ky in dirs]
+        if self.n_in is None and self.n_out is None and len(dirs) > 1:
+            # all directions in one call: shared diffraction matrices, run in parallel
+            mirror = None if self.mirror is None else complex(_at(self.mirror, wavelength))
+            outs = _core.output_many(np.ascontiguousarray(fields, dtype=complex), self.pixelsize,
+                                     wavelength, self.epsilon(wavelength), self.dz,
+                                     np.array([d[0] for d in dirs], float),
+                                     np.array([d[1] for d in dirs], float),
+                                     self.betamax_inside, mirror)
+            outs = [self.leave(o, wavelength) for o in outs]
+        else:
+            outs = [self.output(f, wavelength, beta, phi) for f, (beta, phi, _, _) in zip(fields, dirs)]
+        for out in outs:
             out = objective(out, self.pixelsize, wavelength, na_objective, focus, n_medium)
-            total += abs(a[0] * out[0] + a[1] * out[1]) ** 2   # intensities add: incoherent
+            total += abs(a[0] * out[0] + a[1] * out[1]) ** 2   # incoherent: add intensities
         return total / len(dirs)
 
     def image(self, wavelengths, polarizer: float = 0.0, analyzer: float = np.pi / 2, **microscope):
@@ -163,7 +173,7 @@ class Imaging:
         else:
             mirror = _at(self.mirror, wavelength)
             for k in range(self.npass):
-                up = _core.reflect_epsilon(f, *args, eps, self.dz, mirror)
+                up = _core.reflect_epsilon(f, *args, eps, self.dz, mirror, beta, phi, bm)
                 if e_in is None:
                     out += up
                     break

@@ -747,6 +747,56 @@ fn shg_columns<'py>(
     Ok(d)
 }
 
+/// Many incoming fields (e.g. the directions of a condenser) through the same sample at once:
+/// transmitted (mirror = None) or reflected off `mirror`. The diffraction matrices are shared
+/// between the fields and the fields run in parallel.
+///
+/// fields: complex (D, 2, ny, nx); betas, phis: (D,) directions of the fields
+/// epsilon: (nz, ny, nx, 3, 3), top layer first
+/// Returns the outgoing fields (D, 2, ny, nx) at the top (mirror) or bottom of the sample.
+#[pyfunction]
+#[pyo3(signature = (fields, pixelsize, wavelength, epsilon, dz, betas, phis, betamax = 0.9, mirror = None))]
+#[allow(clippy::too_many_arguments)]
+fn output_many<'py>(
+    py: Python<'py>,
+    fields: PyReadonlyArray4<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    epsilon: PyReadonlyArrayDyn<'py, C>,
+    dz: f64,
+    betas: PyReadonlyArray1<'py, f64>,
+    phis: PyReadonlyArray1<'py, f64>,
+    betamax: f64,
+    mirror: Option<C>,
+) -> PyResult<Bound<'py, numpy::PyArray4<C>>> {
+    let all = fields.as_array();
+    let (nd, two, ny, nx) = all.dim();
+    let (b, p) = (betas.as_slice()?.to_vec(), phis.as_slice()?.to_vec());
+    if two != 2 || b.len() != nd || p.len() != nd {
+        return Err(PyValueError::new_err("need fields (D, 2, ny, nx) and D betas and phis"));
+    }
+    let mut fs: Vec<Array3<C>> = (0..nd).map(|d| all.index_axis(Axis(0), d).to_owned()).collect();
+    let probe = Array3::<C>::zeros((2, ny, nx));
+    let layers = epsilon_layer_3d(&probe, epsilon)?;
+    let ok = py.detach(|| match mirror {
+        None => {
+            let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
+            dtmmx_core::diffraction::propagate_stack_many(&mut fs, pixelsize, wavelength, &refs, dz, &b, &p, true, betamax)
+        }
+        Some(n) => dtmmx_core::reflection::reflect_sample_many(
+            &mut fs, pixelsize, wavelength, &layers, dz, &Epsilon::isotropic_complex(n), &b, &p, betamax,
+        ),
+    });
+    if !ok {
+        return Err(PyValueError::new_err("output_many: singular mode matrix"));
+    }
+    let mut out = numpy::ndarray::Array4::<C>::zeros((nd, 2, ny, nx));
+    for (d, f) in fs.into_iter().enumerate() {
+        out.index_axis_mut(Axis(0), d).assign(&f);
+    }
+    Ok(out.into_pyarray(py))
+}
+
 /// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -765,6 +815,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(interface, m)?)?;   
     m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?; 
     m.add_function(wrap_pyfunction!(shg_columns, m)?)?;  
+    m.add_function(wrap_pyfunction!(output_many, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
     Ok(())
