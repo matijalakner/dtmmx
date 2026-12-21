@@ -1,132 +1,184 @@
 # dtmmx
 
-Rust implementation of the 4x4 (Berreman) transfer matrix method for
-anisotropic layered media, with Python bindings.
+Optics of liquid-crystal samples: transmission and reflection microscopy, light
+propagation through inhomogeneous anisotropic layers, director relaxation, focused beams
+and second-harmonic generation. The numerical core is written in Rust and used from
+Python.
 
-The aim is a merged and partly rewritten successor of
-[dtmm](https://github.com/IJSComplexMatter/dtmm) and dtmm2, with the numerical
-core moved from numba to Rust. At the moment only the 1D part is implemented:
-plane waves through stacks of homogeneous layers. The diffractive method
-(inhomogeneous layers, FFT mode propagation) is not there yet.
+dtmmx merges and partly rewrites [dtmm](https://github.com/IJSComplexMatter/dtmm) and
+[dtmm2](https://github.com/Andrej5elin/dtmm2) into one library. The numerical core moves from numba to Rust, which makes it
+faster, parallel, and installable as an ordinary Python wheel.
 
-This is work in progress. Interfaces will change.
+This is work in progress. Interfaces may still change.
 
-## What works
+## Installation
 
-- Dielectric tensor from principal values and Euler angles (z-y-z, same
-  convention as dtmm)
-- Berreman matrix for non-magnetic media with arbitrary (also complex,
-  non-diagonal) permittivity tensor and arbitrary plane of incidence
-- Eigenmodes: shifted QR for the eigenvalues, null space for the
-  eigenvectors. Degenerate modes (isotropic media, propagation along the
-  optic axis) are split into p and s polarisation. Modes are sorted into
-  forward/backward by the sign of the Poynting flux (by Im kz for
-  evanescent waves) and normalised to |S_z| = 1.
-- Layer transfer matrices, system matrix and the 2x2 reflection and
-  transmission matrices in the p/s basis
-- Python function `dtmmx.stack_rt` returning R and T for an array of
-  wavelengths
+You need a stable Rust toolchain ([rustup.rs](https://rustup.rs)) and Python 3.11 or newer.
+
+```
+git clone <this repository>
+cd dtmmx
+python3 -m venv .venv
+source .venv/bin/activate
+pip install maturin
+maturin develop --release
+```
+
+Optional extras: `pip install matplotlib` for the interactive viewer and the examples,
+`pip install pytest` for the tests (or `pip install -e ".[viewer,test]"`).
+
+## Quick start
+
+A radial nematic droplet in an isotropic host, between crossed polarizers:
+
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+from dtmmx import Sample, nematic_droplet
+
+director, mask = nematic_droplet((30, 64, 64), radius=14, profile="radial")
+sample = Sample(director, thickness=3000, pixelsize=100,      # nm
+                no=1.5, ne=1.65, mask=mask, n_host=1.5)
+
+rgb = sample.image(np.linspace(400, 700, 12), polarizer=0, analyzer=np.pi / 2)
+plt.imshow(rgb)
+plt.show()
+```
+
+The same sample in the interactive viewer, with sliders for polarizer, analyzer, focus,
+objective aperture and gain. The sample is computed once, so moving a slider is
+immediate:
+
+```python
+from dtmmx import FieldViewer
+FieldViewer(sample, np.linspace(400, 700, 12), na_condenser=0.1).show()
+```
+
+Reflection from a sample on a mirror (silver, n ≈ 0.05 + 4i), seen through a cover glass
+with three passes through the cavity:
+
+```python
+sample.mirror = 0.05 + 4.0j
+sample.n_in, sample.npass = 1.5, 3
+rgb = sample.image(np.linspace(400, 700, 12), na_condenser=0.2, na_objective=0.4)
+```
+
+More in [`examples/`](examples):
+
+| script | what it shows |
+|---|---|
+| `droplet_viewer.py` | radial droplet in the interactive viewer |
+| `pillar_cell.py` | relaxed 5CB pillar cell on silver, in reflection (takes a few minutes) |
+| `shg_cholesteric.py` | SH intensity of a twisted polar cell versus its twist |
+
+## What it can do
+
+**Layered (1D) media**
+- Berreman 4×4 method for any dielectric tensor (biaxial, absorbing, tilted), any angle
+  of incidence: `stack_rt`, `stack_rt_director`, and `stack_rt_d` with dispersion
+- scattering-matrix formulation, stable for thick and evanescent layers
+- general media with magnetic permeability and optical activity: `stack_rt_general`,
+  `chiral_medium`, `magnetic_medium`
+
+**Inhomogeneous samples and microscopy**
+- split-step propagation through director fields (nz, ny, nx, 3) with diffraction
+  (`Sample`), several materials per layer (`mask`, `n_host`)
+- reflection microscopy off a mirror under the sample
+- Fresnel interfaces to covers (`n_in`, `n_out`) and multiple passes (`npass`)
+- Köhler illumination with a condenser aperture (`na_condenser`); all directions run in
+  one parallel call
+- objective aperture and defocus (`na_objective`, `focus`)
+- colour images under D65 (`image`), interactive `FieldViewer`
+- incident beams: `gaussian_beam`, `focused_beam` (aplanatic, Richards–Wolf
+  polarization), `aperture`
+
+**Director fields**
+- generators: `planar`, `homeotropic`, `twisted`, `cholesteric`, `nematic_droplet`
+  (radial, bipolar), `cholesteric_droplet`, `sphere_mask`
+- Landau–de Gennes Q-tensor relaxation (`relax_q`, `PillarCell.relax`) with three
+  elastic constants, strong and weak (Rapini–Papoular) anchoring, an electric field
+  (Fréedericksz transition) and chirality (cholesteric pitch)
+- `PillarCell`: an LC layer on a wafer with a square lattice of pillars; material
+  presets such as `FIVE_CB`
+- I/O: `read_raw`, `read_director` (any axis and component order), `save_sample`,
+  `load_sample`
+
+**Nonlinear optics**
+- second-harmonic generation in layered polar media: `shg_image`, `chi2_uniaxial`.
+  The SH generated in each layer is integrated exactly (closed form), including
+  reflections at the covers.
+
+## Validation
+
+Besides the unit tests, dtmmx was checked against independent results:
+
+- **dtmm** (`validation/compare_dtmm.py`): homogeneous and 1D-varying samples agree
+  to 1e-14.
+- **RCWA** (`validation/rcwa.py`, a small rigorous Fourier-modal solver): diffraction
+  efficiencies of smooth liquid-crystal gratings agree to about 4e-4. Gratings with
+  sharp edges need a lower `betamax_inside`; the split-step method is an approximation
+  there.
+- **closed-form results**: Fresnel coefficients, Airy fringes of a Fabry–Pérot layer,
+  the Fréedericksz threshold of 5CB (≈ 0.74 V), the cholesteric half-pitch twist,
+  Gaussian-beam spreading, Boyd's sinc² law for SHG phase matching.
+
+`compare_dtmm.py` needs an environment where dtmm imports (numba, numpy < 2).
+
+Known open point: for a full 3D droplet, dtmmx and dtmm differ by about 11 %, which is
+not yet explained.
+
+## Conventions
+
+- **Lengths in nm**, angles in radians (the viewer's sliders show degrees).
+- **Director arrays** have shape `(nz, ny, nx, 3)`, with layer 0 the one the light
+  meets first. Components are (x, y, z).
+- **Fields** have shape `(2, ny, nx)`: (Ex, Ey), transverse electric field.
+- Inside the core: m = (Ex, Hy, Ey, Hx) with H scaled by the vacuum impedance;
+  dm/dz = iΔm with z in units of 1/k0; mode order p+, p−, s+, s−, normalized to
+  |S_z| = 1, so |r|² and |t|² are power fractions.
+- Euler rotation R = Rz(φ) Ry(θ) Rz(ψ), ε = R·diag(ε1, ε2, ε3)·Rᵀ (as in dtmm).
+- `beta = n·sin(θ)` is the tangential wave vector in vacuum units; `phi` is the azimuth
+  of the plane of incidence.
+- SHG uses Boyd's conventions: χ(2) = 2d, intensities in W/m².
 
 ## Repository layout
 
 ```
-Cargo.toml              workspace + Python extension crate
-pyproject.toml          maturin build configuration
-src/lib.rs              PyO3 bindings
-crates/dtmmx-core/      numerical core (pure Rust, no Python dependency)
-    src/lib.rs          small complex matrix routines (4x4 product, inverse)
-    src/material.rs     dielectric tensor, Berreman matrix
-    src/eig.rs          4x4 eigenvalues (Hessenberg + shifted QR), null space
-    src/modes.rs        eigenmodes, sorting, normalisation
-    src/stack.rs        transfer, system and scattering matrices
+Cargo.toml                 workspace and the Python extension crate
+pyproject.toml             maturin build configuration
+src/lib.rs                 PyO3 bindings (the dtmmx._core module)
+crates/dtmmx-core/src/     numerical core, pure Rust, no Python dependency
+    material.rs, medium.rs     dielectric tensors, Berreman matrix, general media
+    eig.rs, modes.rs           4×4 eigenproblem, eigenmodes
+    stack.rs, smatrix.rs       transfer and scattering matrices
+    dispersion.rs, color.rs    dispersion models, spectrum → sRGB
+    diffraction.rs             split-step propagation through inhomogeneous layers
+    jones.rs                   2×2 extended Jones method (no reflections)
+    interface.rs, reflection.rs  covers, mirror
+    director.rs, relax.rs      director ↔ ε, Q-tensor relaxation
+    shg.rs                     second-harmonic generation
+python/dtmmx/              Python layer: Sample, PillarCell, microscope, beams,
+                           generators, I/O, viewer, SHG
+tests/                     Python tests (pytest)
+examples/                  example scripts
+validation/                comparisons with dtmm and RCWA
 ```
 
-## Building
-
-Requires a Rust toolchain (stable) and Python >= 3.9.
+## Tests
 
 ```
-python3 -m venv .venv
-source .venv/bin/activate
-pip install maturin numpy
-maturin develop --release
+cargo test --release -p dtmmx-core     # Rust core
+pytest -q tests                        # Python (after maturin develop)
 ```
 
-Tests of the core:
-
-```
-cargo test --workspace
-```
-
-## Example
-
-Reflectance of glass with a quarter-wave anti-reflection layer designed
-for 550 nm, at normal incidence:
-
-```python
-import numpy as np
-import dtmmx
-
-ns = 1.5
-nf = np.sqrt(ns)
-wl = np.linspace(400, 700, 301)          # nm
-
-# layer: (principal values of eps, (psi, theta, phi), thickness in nm)
-coating = ([nf**2 + 0j] * 3, (0.0, 0.0, 0.0), 550 / (4 * nf))
-
-R, T = dtmmx.stack_rt(1.0, [coating], ns, wl, 0.0, 0.0)
-Rp = np.abs(R[:, 0, 0])**2               # p -> p reflectance
-```
-
-Arguments of `stack_rt(n_in, layers, n_out, wavelengths, beta, phi)`:
-
-- `n_in`, `n_out`: refractive indices of the (isotropic) input and output media
-- `layers`: list of layers, ordered from the input side
-- `wavelengths`: 1D numpy array, same length unit as the layer thicknesses
-- `beta = n_in * sin(theta_inc)`, `phi`: azimuth of the plane of incidence
-
-`R` and `T` have shape `(n_wavelengths, 2, 2)`. Index 0 is p, index 1 is s;
-`R[k, i, j]` is the amplitude of reflected mode `i` for incident mode `j`.
-Because of the mode normalisation, `abs(R)**2` and `abs(T)**2` are power
-fractions directly.
-
-## Conventions
-
-- Field vector `m = (Ex, Hy, Ey, Hx)`, with H multiplied by the vacuum
-  impedance, so that curl E = i k0 H and curl H = -i k0 eps E
-- Lengths in units of 1/k0 inside the core; `dm/dz = i Delta m`
-- Euler rotation `R = Rz(phi) Ry(theta) Rz(psi)`, `eps = R diag(e1, e2, e3) R^T`
-- Mode order in the field matrix: p+, p-, s+, s-
-
-These follow dtmm2, so that results can be compared directly.
-
-## Validation
-
-The core tests check, among other things:
-
-- reflectance of a single interface against the Fresnel equations
-- zero reflectance of a quarter-wave layer with n = sqrt(n_s)
-- R + T = 1 for a lossless stack of two tilted birefringent layers at
-  oblique incidence
-- eigenvalues for isotropic, tilted uniaxial and evanescent cases against
-  closed-form expressions, and Delta F = F alpha for absorbing biaxial media
-
-Comparison with dtmm2 on the same samples is still to be done.
-
-## Known limitations
-
-- Only homogeneous layers (no diffraction)
-- Non-magnetic media only (mu = 1, no optical activity)
-- Layers are combined with transfer matrices, which overflow for thick
-  layers with evanescent modes (e.g. beyond total internal reflection).
-  A scattering-matrix formulation would fix this.
-- Single-threaded
-- Isotropic input and output media only
+GitHub Actions runs both on every push, on Linux, macOS and Windows
+(`.github/workflows/ci.yml`).
 
 ## References
 
-- D. W. Berreman, Optics in stratified and anisotropic media: 4x4-matrix
-  formulation, J. Opt. Soc. Am. 62, 502 (1972)
-- A. Petelin and I. Muševič, Focused beam propagation in cholesteric
-  liquid crystals, Opt. Express 33, 32955 (2025)
+- D. W. Berreman, Optics in stratified and anisotropic media: 4×4-matrix formulation,
+  J. Opt. Soc. Am. 62, 502 (1972)
+- A. Petelin and I. Muševič, Focused beam propagation in cholesteric liquid crystals,
+  Opt. Express 33, 32955 (2025)
+- R. W. Boyd, Nonlinear Optics (Academic Press)
 - dtmm: https://github.com/IJSComplexMatter/dtmm

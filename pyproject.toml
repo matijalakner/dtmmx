@@ -5,8 +5,19 @@ build-backend = "maturin"
 [project]
 name = "dtmmx"
 version = "0.1.0"
-requires-python = ">=3.9"
+description = "Optics of liquid-crystal samples (4x4 Berreman, diffraction, reflection microscopy, SHG) with a Rust core"
+readme = "README.md"
+requires-python = ">=3.11"
 dependencies = ["numpy"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+viewer = ["matplotlib"]
+test = ["pytest"]
 
 [tool.maturin]
 python-source = "python"
