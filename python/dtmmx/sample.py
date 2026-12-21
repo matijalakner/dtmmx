@@ -116,17 +116,7 @@ class Imaging:
         dirs = illumination_directions(self.shape, self.pixelsize, wavelength,
                                     na_condenser, max_directions)
         fields = [tilted_wave(self.shape, self.pixelsize, kx, ky, polarizer) for _, _, kx, ky in dirs]
-        if self.n_in is None and self.n_out is None and len(dirs) > 1:
-            # all directions in one call: shared diffraction matrices, run in parallel
-            mirror = None if self.mirror is None else complex(_at(self.mirror, wavelength))
-            outs = _core.output_many(np.ascontiguousarray(fields, dtype=complex), self.pixelsize,
-                                     wavelength, self.epsilon(wavelength), self.dz,
-                                     np.array([d[0] for d in dirs], float),
-                                     np.array([d[1] for d in dirs], float),
-                                     self.betamax_inside, mirror)
-            outs = [self.leave(o, wavelength) for o in outs]
-        else:
-            outs = [self.output(f, wavelength, beta, phi) for f, (beta, phi, _, _) in zip(fields, dirs)]
+        outs = self.outputs(fields, wavelength, dirs)
         for out in outs:
             out = objective(out, self.pixelsize, wavelength, na_objective, focus, n_medium)
             total += abs(a[0] * out[0] + a[1] * out[1]) ** 2   # incoherent: add intensities
@@ -180,6 +170,20 @@ class Imaging:
                 t, f = _core.interface(up, *args, top, e_in, False, bm)
                 out += t
         return self.leave(out, wavelength)
+
+    def outputs(self, fields, wavelength: float, dirs):
+        """`output` for many incoming fields at once; `dirs[i]` = (beta, phi, kx, ky) of
+        fields[i]. Without covers all fields go through Rust in one call (shared
+        diffraction matrices, in parallel); with covers they fo one by one."""
+        if self.n_in is None and self.n_out is None and len(fields) > 1:
+            mirror = None if self.mirror is None else complex(_at(self.mirror, wavelength))
+            outs = _core.output_many(np.ascontiguousarray(fields, dtype=complex), self.pixelsize,
+                                     wavelength, self.epsilon(wavelength), self.dz,
+                                     np.array([d[0] for d in dirs], float),
+                                     np.array([d[1] for d in dirs], float),
+                                     self.betamax_inside, mirror)
+            return [self.leave(o, wavelength) for o in outs]
+        return [self.output(f, wavelength, d[0], d[1]) for f, d in zip(fields, dirs)]
 
     def leave(self, field, wavelength: float):
         """What leaves the sample towards the detector: plane waves with beta >= `betamax`

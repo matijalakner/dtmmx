@@ -38,6 +38,7 @@ from .generators import cholesteric, cholesteric_droplet, nematic_droplet, spher
 from .io import load_sample, read_director, read_raw, save_sample
 from .media import chiral_medium, magnetic_medium, stack_rt_general
 from .nonlinear import chi2_uniaxial, shg_image
+from .viewer import FieldViewer
 
 __all__ = [
     "Dispersion", "Material", "Sample", "homeotropic", "jones_director", "planar",
@@ -50,4 +51,5 @@ __all__ = [
     "FIVE_CB",
     "aperture", "focused_beam", "gaussian_beam",
     "chi2_uniaxial", "shg_image",
+    "FieldViewer",
 ]
