@@ -17,6 +17,6 @@ out_of_focus = cell.image(wl, na_condenser=0.3, na_objective=0.4, max_directions
 fig, axs = plt.subplots(1, 3, figsize=(8, 9))
 axs[0].imshow(ideal, origin="lower"); axs[0].set_title("ideal")
 axs[1].imshow(real, origin="lower"); axs[1].set_title("real")
-axs[1].imshow(out_of_focus, origin="lower"); axs[1].set_title("out of focus")
+axs[2].imshow(out_of_focus, origin="lower"); axs[1].set_title("out of focus")
 fig.suptitle("Image with crossed polarizers in reflection")
 plt.show()

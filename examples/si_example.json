@@ -1,0 +1,26 @@
+{
+  "type": "isotropic",
+  "name": "si_example",
+  "n": {
+    "model": "table",
+    "wavelength_nm": [
+      400.0,
+      500.0,
+      600.0,
+      700.0
+    ],
+    "n": [
+      5.57,
+      4.3,
+      3.94,
+      3.79
+    ],
+    "k": [
+      0.39,
+      0.07,
+      0.03,
+      0.01
+    ]
+  },
+  "note": "loaded from si_example.csv"
+}

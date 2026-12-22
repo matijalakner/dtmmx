@@ -1,0 +1,25 @@
+{
+  "type": "uniaxial",
+  "name": "MyLC",
+  "no": {
+    "model": "cauchy",
+    "coefficients": [
+      1.495,
+      0.006,
+      0.0
+    ]
+  },
+  "ne": {
+    "model": "cauchy",
+    "coefficients": [
+      1.69,
+      0.009,
+      0.001
+    ]
+  },
+  "K11": 12.0,
+  "K22": 6.0,
+  "K33": 18.0,
+  "eps_par": 16.0,
+  "eps_perp": 5.0
+}
