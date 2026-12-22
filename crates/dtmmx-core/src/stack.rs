@@ -98,60 +98,6 @@ pub fn reflect_transmit(
     scattering(&a)
 }
 
-/// Homogeneous layer for quicker computations.
-struct LayerModes {
-    alpha: [C; 4],
-    f: Mat4,
-    fi: Mat4,
-    thickness: f64,
-}
-/// version of the multiple wavelengths in reflect_transmit().
-pub fn reflect_transmit_many(
-    n_in: f64,
-    layers: &[Layer],
-    n_out: f64,
-    wavelengths: &[f64],
-    beta: f64,
-    phi: f64,
-) -> Vec<Option<(Mat2, Mat2)>> {
-    use rayon::prelude::*;
-    // Builds modes matrix which is independent of the wavelength.
-    let mut modes = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let (alpha, f) = eigensystem(&layer.eps, beta, phi);
-        let fi = match inv4(&f) {
-            Some(fi) => fi,
-            None => return vec![None; wavelengths.len()],
-        };
-        modes.push(LayerModes { alpha, f, fi, thickness: layer.thickness });
-    }
-    let (_, f_in) = eigensystem(&Epsilon::isotropic(n_in), beta, phi);
-    let (_, f_out) = eigensystem(&Epsilon::isotropic(n_out), beta, phi);
-    let f_out_inv = match inv4(&f_out) {
-        Some(m) => m,
-        None => return vec![None; wavelengths.len()],
-    };
-    // Computations based on the wavelengths.
-    wavelengths
-        .par_iter()
-        .map(|&w| {
-            let k0 = 2.0 * std::f64::consts::PI / w;
-            let mut m = f_in;
-            for lm in &modes {
-                let mut fp = lm.f;
-                for j in 0..4 {
-                    let phase = (C::i()*lm.alpha[j]*(k0*lm.thickness)).exp();
-                    for i in 0..4 {
-                        fp[i][j] *= phase;
-                    }
-                }
-                m = matmul4(&fp, &matmul4(&lm.fi, &m));
-            }
-            scattering(&matmul4(&f_out_inv, &m))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +106,14 @@ mod tests {
         x.norm_sqr()
     }
     
+    #[test]
+    fn inv2_roundtrip() {
+        let a: Mat2 = [[C::new(2.0, 1.0), C::new(0.5, 0.0)], [C::new(-1.0, 0.3), C::new(1.5, -2.0)]];
+        let p = matmul2(&a, &inv2(&a).unwrap());
+        assert!((p[0][0] - C::new(1.0, 0.0)).norm() < 1e-14 && p[0][1].norm() < 1e-14);
+        assert!(p[1][0].norm() < 1e-14 && (p[1][1] - C::new(1.0, 0.0)).norm() < 1e-14);
+    }
+
     #[test]
     fn debug_cover_matrix_invertible() {
         // F of an isotropic medium must be invertible, and F·F⁻¹ = I
@@ -228,4 +182,61 @@ mod tests {
             assert!((total - 1.0).abs() < 1e-10, "column {}: {}", j, total);
         }
     }
+}
+/// Modes of one layer, computed once and reused for every wavelength.
+struct LayerModes {
+    alpha: [C; 4],
+    f: Mat4,
+    fi: Mat4,
+    thickness: f64,
+}
+
+/// R and T for many wavelengths, computed in parallel.
+/// Entry k is None if the calculation failed at wavelengths[k].
+pub fn reflect_transmit_many(
+    n_in: f64,
+    layers: &[Layer],
+    n_out: f64,
+    wavelengths: &[f64],
+    beta: f64,
+    phi: f64,
+) -> Vec<Option<(Mat2, Mat2)>> {
+    use rayon::prelude::*;
+
+    // 1. Everything that does not depend on the wavelength: once.
+    let mut modes = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let (alpha, f) = eigensystem(&layer.eps, beta, phi);
+        let fi = match inv4(&f) {
+            Some(fi) => fi,
+            None => return vec![None; wavelengths.len()],
+        };
+        modes.push(LayerModes { alpha, f, fi, thickness: layer.thickness });
+    }
+    let (_, f_in) = eigensystem(&Epsilon::isotropic(n_in), beta, phi);
+    let (_, f_out) = eigensystem(&Epsilon::isotropic(n_out), beta, phi);
+    let f_out_inv = match inv4(&f_out) {
+        Some(m) => m,
+        None => return vec![None; wavelengths.len()],
+    };
+
+    // 2. Per wavelength: only phases and matrix products, in parallel.
+    wavelengths
+        .par_iter()
+        .map(|&w| {
+            let k0 = 2.0 * std::f64::consts::PI / w;
+            let mut m = f_in; // start from F_in, so that at the end A = F_out⁻¹ · M · F_in
+            for lm in &modes {
+                let mut fp = lm.f;
+                for j in 0..4 {
+                    let phase = (C::i() * lm.alpha[j] * (k0 * lm.thickness)).exp();
+                    for i in 0..4 {
+                        fp[i][j] *= phase;
+                    }
+                }
+                m = matmul4(&fp, &matmul4(&lm.fi, &m));
+            }
+            scattering(&matmul4(&f_out_inv, &m))
+        })
+        .collect()
 }

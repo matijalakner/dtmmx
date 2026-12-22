@@ -4,9 +4,6 @@ use crate::modes::eigensystem;
 use crate::stack::{inv2, Layer, Mat2};
 use crate::{Epsilon, C, ONE, ZERO};
 
-const EX: usize = 0;
-const EY: usize = 2;
-
 fn mul(a: &Mat2, b: &Mat2) -> Mat2 {
     let mut o = [[ZERO; 2]; 2];
     for i in 0..2 {
@@ -19,16 +16,21 @@ fn mul(a: &Mat2, b: &Mat2) -> Mat2 {
     o
 }
 
-/// The forward (`forward = true`) or backward mode of a medium, described by their
+/// Forward modes of a medium, described by their transverse E field:
+/// kz of the two forward modes, and the 2x2 matrix whose columns are (Ex, Ey) of each mode.
+pub fn forward_modes(eps: &Epsilon, beta: f64, phi: f64) -> ([C; 2], Mat2) {
+    let (alpha, f) = eigensystem(eps, beta, phi);
+    // forward modes are columns 0 (p+) and 2 (s+); Ex is row 0, Ey is row 2
+    let e = [[f[0][0], f[0][2]], [f[2][0], f[2][2]]];
+    ([alpha[0], alpha[2]], e)
+}
+
+/// The forward (`forward = true`) or backward modes of a medium, described by their
 /// transverse E field: their kz, and the 2x2 matrix whose columns are (Ex, Ey) of each mode.
 pub fn modes_2x2(eps: &Epsilon, beta: f64, phi: f64, forward: bool) -> ([C; 2], Mat2) {
-    let (a, b) = if forward { (0, 2) } else { (1, 3) };
     let (alpha, f) = eigensystem(eps, beta, phi);
-    let e = [
-        [f[EX][a], f[EX][b]],
-        [f[EY][a], f[EY][b]],
-    ];
-    ([alpha[a], alpha[b]], e)
+    let (a, b) = if forward { (0, 2) } else { (1, 3) }; // (p, s) columns of F
+    ([alpha[a], alpha[b]], [[f[0][a], f[0][b]], [f[2][a], f[2][b]]])
 }
 
 /// Jones matrix of one layer: E · diag(e^{iα·kd}) · E⁻¹, acting on (Ex, Ey).
@@ -49,7 +51,7 @@ pub fn jones_many(layers: &[Layer], wavelengths: &[f64], beta: f64, phi: f64) ->
     use rayon::prelude::*;
     let mut modes = Vec::with_capacity(layers.len());
     for layer in layers {
-        let (alpha, e) = modes_2x2(&layer.eps, beta, phi, true);
+        let (alpha, e) = forward_modes(&layer.eps, beta, phi);
         match inv2(&e) {
             Some(e_inv) => modes.push((alpha, e, e_inv, layer.thickness)),
             None => return vec![None; wavelengths.len()],
@@ -67,7 +69,6 @@ pub fn jones_many(layers: &[Layer], wavelengths: &[f64], beta: f64, phi: f64) ->
         })
         .collect()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -88,8 +89,7 @@ mod tests {
         let res = jones_many(&layers, &wl, 0.0, 0.0);
         for (k, &w) in wl.iter().enumerate() {
             let j = res[k].unwrap();
-            let expected = (2.0 * psi).sin().powi(2)
-                * (std::f64::consts::PI * 0.1 * d / w).sin().powi(2);
+            let expected = (2.0 * psi).sin().powi(2) * (std::f64::consts::PI * 0.1 * d / w).sin().powi(2);
             assert!((j[1][0].norm_sqr() - expected).abs() < 1e-12);
         }
     }

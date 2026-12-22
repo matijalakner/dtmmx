@@ -17,10 +17,7 @@ impl Table {
         let mut wl = Vec::new();
         let mut cols: Vec<Vec<f64>> = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let nums: Vec<f64> = line
-                .split_whitespace()
-                .map(|x| x.parse().expect("bad number in data file"))
-                .collect();
+            let nums: Vec<f64> = line.split_whitespace().map(|x| x.parse().expect("bad number in data file")).collect();
             if cols.is_empty() {
                 cols = vec![Vec::new(); nums.len() - 1];
             }
@@ -63,16 +60,13 @@ pub fn d65(wavelength: f64) -> f64 {
 pub fn spectrum_to_xyz(wavelengths: &[f64], spectrum: &[f64]) -> [f64; 3] {
     let mut xyz = [0.0; 3];
     let mut norm = 0.0;
-
     for (&w, &s) in wavelengths.iter().zip(spectrum) {
-        let c = cmf(w);
-        let light = d65(w);
+        let (c, light) = (cmf(w), d65(w));
         for k in 0..3 {
             xyz[k] += s * light * c[k];
         }
-        norm += light * c[1]; // once per wavelength, outside the k loop
+        norm += light * c[1];
     }
-    // the sums are complete: normalize once
     if norm > 0.0 {
         for v in xyz.iter_mut() {
             *v /= norm;
@@ -84,13 +78,13 @@ pub fn spectrum_to_xyz(wavelengths: &[f64], spectrum: &[f64]) -> [f64; 3] {
 /// sRGB gamma curve for one linear channel in [0, 1].
 fn srgb_gamma(v: f64) -> f64 {
     if v <= 0.0031308 {
-        12.92 * v                          // linear segment near black
+        12.92 * v
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055  // power law for everything else
+        1.055 * v.powf(1.0 / 2.4) - 0.055
     }
 }
 
-/// What eye sees -> what the screen must show.
+/// XYZ (D65 white) → sRGB in [0, 1], with gamma; out-of-gamut values are clipped.
 pub fn xyz_to_srgb(xyz: [f64; 3]) -> [f64; 3] {
     const M: [[f64; 3]; 3] = [
         [3.2404542, -1.5371385, -0.4985314],
@@ -99,7 +93,7 @@ pub fn xyz_to_srgb(xyz: [f64; 3]) -> [f64; 3] {
     ];
     let mut rgb = [0.0; 3];
     for i in 0..3 {
-        let lin = M[i][0]*xyz[0] + M[i][1]*xyz[1] + M[i][2]*xyz[2];
+        let lin = M[i][0] * xyz[0] + M[i][1] * xyz[1] + M[i][2] * xyz[2];
         rgb[i] = srgb_gamma(lin.clamp(0.0, 1.0));
     }
     rgb
@@ -146,14 +140,5 @@ mod tests {
         let spec: Vec<f64> = wl.iter().map(|&w| if w > 600.0 { 1.0 } else { 0.0 }).collect();
         let rgb = xyz_to_srgb(spectrum_to_xyz(&wl, &spec));
         assert!(rgb[0] > 0.8 && rgb[1] < 0.6 && rgb[2] < 0.2, "{:?}", rgb);
-    }
-
-    #[test]
-    fn debug_steps() {
-        let wl = visible();
-        let xyz = spectrum_to_xyz(&wl, &vec![1.0; wl.len()]);
-        println!("xyz of white:        {:?}   (expected ≈ [0.9505, 1.0, 1.0888])", xyz);
-        println!("srgb of D65 white:   {:?}   (expected ≈ [1, 1, 1])", xyz_to_srgb([0.95047, 1.0, 1.08883]));
-        println!("gamma(0.5), gamma(1): {} {}   (expected 0.7354, 1.0)", srgb_gamma(0.5), srgb_gamma(1.0));
     }
 }

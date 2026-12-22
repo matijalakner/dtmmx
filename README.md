@@ -6,7 +6,7 @@ and second-harmonic generation. The numerical core is written in Rust and used f
 Python.
 
 dtmmx merges and partly rewrites [dtmm](https://github.com/IJSComplexMatter/dtmm) and
-[dtmm2](https://github.com/Andrej5elin/dtmm2) into one library. The numerical core moves from numba to Rust, which makes it
+dtmm2 into one library. The numerical core moves from numba to Rust, which makes it
 faster, parallel, and installable as an ordinary Python wheel.
 
 This is work in progress. Interfaces may still change.
@@ -103,6 +103,20 @@ More in [`examples/`](examples):
 - I/O: `read_raw`, `read_director` (any axis and component order), `save_sample`,
   `load_sample`
 
+**Micropillar arrays** (`PillarArray`, after Kara et al., Nat. Phys. 21, 1404 (2025))
+- hexagonal, square or custom arrays of pillars in an LC layer on a wafer, periodic or
+  not; homeotropic, planar or degenerate anchoring on walls, wafer and top
+- the elastic-dipole state (defect position, signature, vacancies, double occupancy)
+- the analytic multi-defect Ansatz of Čopar & Kos with image and spiral charges
+- relaxation of the in-plane director at fixed topology (conjugate gradients) or free
+  2D Landau–de Gennes (L-BFGS); `find_defects`, `measure_dipoles`
+- the XY dipole model: quench, sliding droplets, radial flow, domain statistics
+- 3D director, quick Jones image (`pom_image`), exact column (`column_response`) and the
+  full diffractive reflection microscope (`optics()`), with the LC as reference medium
+  so that high-index pillars (Si) are handled correctly
+- materials: `RefractiveIndex` (constant, Cauchy, Sellmeier, table), `IsotropicMaterial`,
+  `LCMaterial`, presets (5CB, E7, water, BK7, Si, Ag, …), files by name
+
 **Nonlinear optics**
 - second-harmonic generation in layered polar media: `shg_image`, `chi2_uniaxial`.
   The SH generated in each layer is integrated exactly (closed form), including
@@ -118,6 +132,9 @@ Besides the unit tests, dtmmx was checked against independent results:
   efficiencies of smooth liquid-crystal gratings agree to about 4e-4. Gratings with
   sharp edges need a lower `betamax_inside`; the split-step method is an approximation
   there.
+- **the `material` package** (IJS pillar-cell code): the pillar geometry, Ansatz,
+  relaxations, defects, XY protocols, 3D director, Jones image and column response of
+  `PillarArray` reproduce it to 1e-9 or better (reference data in `tests/data/`).
 - **closed-form results**: Fresnel coefficients, Airy fringes of a Fabry–Pérot layer,
   the Fréedericksz threshold of 5CB (≈ 0.74 V), the cholesteric half-pitch twist,
   Gaussian-beam spreading, Boyd's sinc² law for SHG phase matching.
@@ -157,10 +174,13 @@ crates/dtmmx-core/src/     numerical core, pure Rust, no Python dependency
     interface.rs, reflection.rs  covers, mirror
     director.rs, relax.rs      director ↔ ε, Q-tensor relaxation
     shg.rs                     second-harmonic generation
-python/dtmmx/              Python layer: Sample, PillarCell, microscope, beams,
-                           generators, I/O, viewer, SHG
+    lattice.rs, ansatz.rs      pillar arrays: nearest pillar, multi-defect Ansatz
+    relax2d.rs, lbfgs.rs       2D director relaxation (CG, Landau–de Gennes), L-BFGS
+    xy.rs                      elastic-dipole (XY) model
+python/dtmmx/              Python layer: Sample, PillarCell, PillarArray, materials,
+                           microscope, beams, generators, I/O, viewer, SHG
 tests/                     Python tests (pytest)
-examples/                  example scripts
+examples/                  example scripts and the pillar_cell_dtmmx notebook
 validation/                comparisons with dtmm and RCWA
 ```
 
@@ -182,4 +202,3 @@ GitHub Actions runs both on every push, on Linux, macOS and Windows
   Opt. Express 33, 32955 (2025)
 - R. W. Boyd, Nonlinear Optics (Academic Press)
 - dtmm: https://github.com/IJSComplexMatter/dtmm
-- dtmm2: https://github.com/Andrej5elin/dtmm2

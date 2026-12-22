@@ -1,9 +1,19 @@
 //! Second-harmonic generation in 1D stacks (as in dtmm2), with all reflections of both
 //! waves, in the undepleted-pump approximation.
 //!
-//! Conventions (Boyd): real fields E(t) = E·e^{−iωt} + c.c., intensity I = I = 2nε0c|E|²,
+//! Conventions (Boyd): real fields E(t) = E·e^{−iωt} + c.c., intensity I = 2nε0c|E|²,
 //! nonlinear polarization P_i(2ω) = ε0·Σ χ_ijk·E_j(ω)·E_k(ω) with χ_ijk = 2·d_ijk (m/V).
 //! Lengths in nm, fields in V/m, intensities in W/m².
+//!
+//! 1. The fundamental is solved exactly through the stack (4x4, reflections included).
+//! 2. In each layer it is a sum of eigenmodes c_j·F_j·e^{i·k1·α_j·z}, so P(2ω) is a sum of
+//!    terms e^{i·k1(α_j + α_l)·z}.
+//! 3. The second harmonic obeys dm/dz = i·k2·(Δ2·m + s(P)), where s is the source that P
+//!    adds to Maxwell's equations (it enters like ε·E in D). In the SH eigenmode basis each
+//!    term integrates in closed form over the layer, so there is no discretization in z
+//!    beyond the layers themselves.
+//! 4. The generated field is matched to the covers (nothing comes in from outside at 2ω),
+//!    which gives the SH leaving through the top (reflected) and the bottom (transmitted).
 
 use crate::modes::eigensystem;
 use crate::stack::{inv2, Mat2};
@@ -15,14 +25,14 @@ pub const Z0: f64 = 376.730313668;
 
 /// One layer for SHG: dielectric tensors at ω and 2ω, χ(2) in the lab frame (m/V), thickness.
 #[derive(Clone, Copy, Debug)]
-pub struct ShgLayer{
+pub struct ShgLayer {
     pub eps_w: Epsilon,
     pub eps_2w: Epsilon,
     pub chi: [[[f64; 3]; 3]; 3],
     pub thickness: f64,
 }
 
-/// Results: intesities (W/m²) of the fundamental and the SH leaving the stack,  and the
+/// Results: intensities (W/m²) of the fundamental and the SH leaving the stack, and the
 /// transverse E fields (Ex, Ey) of the SH leaving through the top (reflected) and bottom.
 #[derive(Clone, Copy, Debug)]
 pub struct ShgResult {
@@ -37,7 +47,6 @@ pub struct ShgResult {
 const FWD: [usize; 2] = [0, 2];
 const BWD: [usize; 2] = [1, 3];
 
-/// Helpers
 fn block(a: &Mat4, rows: [usize; 2], cols: [usize; 2]) -> Mat2 {
     [[a[rows[0]][cols[0]], a[rows[0]][cols[1]]], [a[rows[1]][cols[0]], a[rows[1]][cols[1]]]]
 }
@@ -74,7 +83,7 @@ fn transfer(alpha: &[C; 4], f: &Mat4, f_inv: &Mat4, kd: f64) -> Mat4 {
 }
 
 /// SHG of a plane wave (Jones vector `jones` of the incident E field, intensity `intensity`)
-/// through `layers` between covers given at ω and 2ω.
+/// through `layers` between isotropic-or-not covers given at ω and 2ω.
 #[allow(clippy::too_many_arguments)]
 pub fn shg_1d(
     cover_in: (&Epsilon, &Epsilon),
@@ -90,8 +99,8 @@ pub fn shg_1d(
     let k2 = 2.0 * k1;
     // --- covers
     let (_, fin1) = eigensystem(cover_in.0, beta, phi);
-    let (_, fin2) = eigensystem(cover_in.1, beta, phi);
     let (_, fout1) = eigensystem(cover_out.0, beta, phi);
+    let (_, fin2) = eigensystem(cover_in.1, beta, phi);
     let (_, fout2) = eigensystem(cover_out.1, beta, phi);
     // --- layer modes and transfer matrices
     struct L {
@@ -109,7 +118,7 @@ pub fn shg_1d(
     for l in layers {
         let (a1, f1) = eigensystem(&l.eps_w, beta, phi);
         let (a2, f2) = eigensystem(&l.eps_2w, beta, phi);
-        let (f1i, f2i) = (inv4(&f1)?, inv4(&f2)?);                       
+        let (f1i, f2i) = (inv4(&f1)?, inv4(&f2)?);
         let t1 = transfer(&a1, &f1, &f1i, k1 * l.thickness);
         let t2 = transfer(&a2, &f2, &f2i, k2 * l.thickness);
         m1 = matmul4(&t1, &m1);
@@ -117,16 +126,16 @@ pub fn shg_1d(
         ls.push(L { a1, f1, f1i, a2, f2, f2i, t1, t2 });
     }
     // --- fundamental: incoming amplitudes a, reflected r, transmitted t
-    let e_in = [[fin1[0][0], fin1[0][2]], [fin1[2][0], fin1[2][2]]];     
+    let e_in = [[fin1[0][0], fin1[0][2]], [fin1[2][0], fin1[2][2]]];
     let mut a = mv2(&inv2(&e_in)?, &jones);
-    let power: f64 = a.iter().map(|x| x.norm_sqr()).sum();              
+    let power: f64 = a.iter().map(|x| x.norm_sqr()).sum();
     // modes have |S_z| = 1 with S_z = ½Re(Ex·H̃y* − Ey·H̃x*), and I = 4·S_z/Z0
     let scale = (intensity * Z0 / 4.0 / power).sqrt();
     a = [a[0] * scale, a[1] * scale];
     let g1 = matmul4(&inv4(&fout1)?, &matmul4(&m1, &fin1));
     let r = {
         let rhs = mv2(&block(&g1, BWD, FWD), &a);
-        let x = mv2(&inv2(&block(&g1, BWD, BWD))?, &rhs);               
+        let x = mv2(&inv2(&block(&g1, BWD, BWD))?, &rhs);
         [-x[0], -x[1]]
     };
     let t = {
@@ -153,7 +162,7 @@ pub fn shg_1d(
         for j in 0..4 {
             for k in 0..4 {
                 let amp = c[j] * c[k];
-                if amp.norm() == 0.0 {                                  
+                if amp.norm() == 0.0 {
                     continue;
                 }
                 let mut p = [ZERO; 3];
@@ -180,14 +189,14 @@ pub fn shg_1d(
             g[i] += gen[i];
         }
         m_top = matvec4(&l.t1, &m_top);
-    }                                                                    
+    }
     // --- match the SH to the covers: m_exit = M2·F2in·(0, r2) + g = F2out·(t2, 0)
-    let g2 = matmul4(&inv4(&fout2)?, &matmul4(&m2, &fin2));             
+    let g2 = matmul4(&inv4(&fout2)?, &matmul4(&m2, &fin2));
     let h = matvec4(&inv4(&fout2)?, &g);
     let hb = [h[BWD[0]], h[BWD[1]]];
     let hf = [h[FWD[0]], h[FWD[1]]];
     let r2 = {
-        let x = mv2(&inv2(&block(&g2, BWD, BWD))?, &hb);                
+        let x = mv2(&inv2(&block(&g2, BWD, BWD))?, &hb);
         [-x[0], -x[1]]
     };
     let t2 = {
@@ -197,7 +206,7 @@ pub fn shg_1d(
     let field = |f: &Mat4, cols: [usize; 2], amp: [C; 2]| {
         [f[0][cols[0]] * amp[0] + f[0][cols[1]] * amp[1], f[2][cols[0]] * amp[0] + f[2][cols[1]] * amp[1]]
     };
-    let inten = |x: [C; 2]| 4.0 / Z0 * (x[0].norm_sqr() + x[1].norm_sqr());   // ← inten
+    let inten = |x: [C; 2]| 4.0 / Z0 * (x[0].norm_sqr() + x[1].norm_sqr());
     Some(ShgResult {
         fundamental_r: inten(r),
         fundamental_t: inten(t),
@@ -206,7 +215,7 @@ pub fn shg_1d(
         shg_field_r: field(&fin2, BWD, r2),
         shg_field_t: field(&fout2, FWD, t2),
     })
-}                                                                        
+}
 
 /// χ(2) (= 2d, m/V) of a uniaxial polar medium with its polar axis along the unit vector n
 /// (C∞v symmetry, e.g. a ferroelectric nematic): d33 along n, d31 and d15 across.
@@ -218,12 +227,11 @@ pub fn chi_uniaxial(n: [f64; 3], d33: f64, d31: f64, d15: f64) -> [[[f64; 3]; 3]
             for k in 0..3 {
                 let d = d33 * n[i] * n[j] * n[k]
                     + d31 * n[i] * (delta(j, k) - n[j] * n[k])
-                    + d15 * ((delta(i, j) - n[i] * n[j]) * n[k] 
-                    + (delta(i, k) - n[i] * n[k]) * n[j]);
+                    + d15 * ((delta(i, j) - n[i] * n[j]) * n[k] + (delta(i, k) - n[i] * n[k]) * n[j]);
                 chi[i][j][k] = 2.0 * d;
             }
         }
-    } 
+    }
     chi
 }
 
@@ -234,7 +242,8 @@ mod tests {
     const EPS0: f64 = 8.8541878128e-12;
     const C0: f64 = 299_792_458.0;
 
-    /// Boyd's undepleted result for a slab of thickness L (all SI)
+    /// Boyd's undepleted result for a slab of thickness L (all SI):
+    ///   I(2ω) = 8π²·d²·I²·L²·sinc²(ΔkL/2) / (ε0·c·n_ω²·n_2ω·λ²),   Δk = 4π(n_2ω − n_ω)/λ
     fn boyd(d: f64, i: f64, l: f64, nw: f64, n2w: f64, wl: f64) -> f64 {
         let dk = 4.0 * PI * (n2w - nw) / wl;
         let x = dk * l / 2.0;
@@ -258,7 +267,7 @@ mod tests {
                              [C::new(1.0, 0.0), ZERO], intensity).unwrap();
             let expected = boyd(d33, intensity, l * 1e-9, nw, n2w, wl * 1e-9);
             assert!((res.shg_t - expected).abs() < 1e-3 * peak, "L = {}: {} vs {}", l, res.shg_t, expected);
-            assert!(res.shg_r < 1e-3 * res.shg_t.max(1e-3 * peak), "backward SH is phase mismatched");
+            assert!(res.shg_r < 1e-3 * res.shg_t, "backward SH is phase mismatched");
             assert!((res.fundamental_t / intensity - 1.0).abs() < 1e-12);
         }
     }
@@ -272,16 +281,16 @@ mod tests {
         let one = ShgLayer { eps_w, eps_2w, chi, thickness: 9000.0 };
         let third = ShgLayer { thickness: 3000.0, ..one };
         let air = Epsilon::isotropic(1.0);
-        let jones = [C::new(0.6, 0.0), C::new(0.0, 0.8)];
-        let a = shg_1d((&air, &air), &[one], (&air, &air), 800.0, 0.3, 0.2, jones, 1e12).unwrap();
-        let b = shg_1d((&air, &air), &[third; 3], (&air, &air), 800.0, 0.3, 0.2, jones, 1e12).unwrap();
+        let a = shg_1d((&air, &air), &[one], (&air, &air), 800.0, 0.3, 0.2, [C::new(0.6, 0.0), C::new(0.0, 0.8)], 1e12).unwrap();
+        let b = shg_1d((&air, &air), &[third; 3], (&air, &air), 800.0, 0.3, 0.2, [C::new(0.6, 0.0), C::new(0.0, 0.8)], 1e12).unwrap();
         assert!((a.shg_t / b.shg_t - 1.0).abs() < 1e-9 && (a.shg_r / b.shg_r - 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn centrosymmetric_orientation_cancels() {
-        // opposite polar axes in two halves of a phase-matched slab generate fields of
-        // opposite sign that cancel exactly
+        // two equal layers with opposite polar axes, each a whole number of coherence
+        // lengths... simplest check: opposite axes in two halves of a phase-matched slab
+        // generate fields of opposite sign that cancel exactly
         let eps = Epsilon::isotropic(1.5);
         let up = ShgLayer { eps_w: eps, eps_2w: eps, chi: chi_uniaxial([1.0, 0.0, 0.0], 5e-12, 0.0, 0.0), thickness: 5000.0 };
         let down = ShgLayer { chi: chi_uniaxial([-1.0, 0.0, 0.0], 5e-12, 0.0, 0.0), ..up };

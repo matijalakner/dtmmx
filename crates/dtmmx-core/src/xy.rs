@@ -26,13 +26,14 @@ impl XyModel {
         torque.iter_mut().for_each(|t| *t = 0.0);
         for &(i, j) in &self.pairs {
             let d = theta[i] - theta[j];
+            e += self.j * d * d;
             torque[i] -= 2.0 * self.j * d;
             torque[j] += 2.0 * self.j * d;
-            e += self.j * d*d;
         }
         for i in 0..self.n {
-            torque[i] -= self.m * self.a * (self.m * theta[i]).sin();
-            e -= self.a * (self.m * theta[i]).cos();
+            let mt = self.m * theta[i];
+            e -= self.a * mt.cos();
+            torque[i] -= self.m * self.a * mt.sin();
         }
         if let Some(f) = flow {
             for i in 0..self.n {

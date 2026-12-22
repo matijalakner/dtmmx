@@ -22,7 +22,7 @@ def test_normal_incidence_fresnel(n1, n2):
 
 
 def test_there_and_back_again():
-    # glass → air going up, then air → glass coming down: t_up·t_down = 1 − r²
+    # glass → air → glass for light going up then down: t_down·t_up = 1 − r²
     up, r = _core.interface(plane_wave(), 100.0, 550.0, 2.25 * EYE, EYE, False)
     back, _ = _core.interface(up, 100.0, 550.0, EYE, 2.25 * EYE, True)
     assert back[0, 0, 0] == pytest.approx(1 - r[0, 0, 0] ** 2)

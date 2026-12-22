@@ -1,20 +1,22 @@
-//! Relaxing a liquid-crystal oreientation field: Landau-de Gennes Q-tensor,
-//! one elastic constant, gradient flow (the director field the optics needs).
-//! 
+//! Relaxing a liquid-crystal orientation field: Landau–de Gennes Q-tensor,
+//! three elastic constants, gradient flow (the director field the optics needs).
+//!
 //! Q is symmetric and traceless; it is stored by its 5 independent components
-//! (Qxx, Qxy, Qxz, Qyy, Qyz), with Qzz = -Qxx -Qyy.
+//! (Qxx, Qxy, Qxz, Qyy, Qyz), with Qzz = −Qxx − Qyy.
 //! Free energy density (dimensionless):
-//!   f = a/2·tr Q² − b/3·tr Q³ + c/4·(tr Q²)² + ξ²/2·|∇Q|²
-//! and the gradient flow is ∂Q/∂t = −δF/δQ (made traceless).
-//!
-//! Optional term:
-//!   field  f_E = −c_E/2 · u·Q·u (u a unit vector): with c_E > 0 the director turns towards
-//!          u (positive dielectric anisotropy), with c_E < 0 away from it. For
-//!          Q = S(n⊗n − I/3) this is −½·c_E·S·(u·n)² + const, so ε0·Δε·E² = c_E·S.
-//!
+//!   f = a/2·tr Q² − b/3·tr Q³ + c/4·(tr Q²)²
+//!     + L1/2·∂kQij∂kQij + L2/2·∂jQij∂kQik + L3/2·Qkl∂kQij∂lQij
+//! with L1 = ξ², L2 = l2·ξ², L3 = l3·ξ². For Q = S(n⊗n − I/3) the elastic part is the
+//! Frank energy with
+//!   K11 = S²(2L1 + L2) − 2/3·S³L3,  K22 = 2S²L1 − 2/3·S³L3,  K33 = S²(2L1 + L2) + 4/3·S³L3.
+//! Optional terms:
 //!   chirality   f_ch = 2·q0·L1·k22·ε_ikl·Q_ij·∂kQ_lj   (k22 = K22 in units of 2S²L1), which
 //!               for Q = S(n⊗n − I/3) is K22·q0·n·(∇×n): a helix with pitch 2π/q0 is preferred
-
+//!   field       f_E = −c_E/2 · u·Q·u   (u a unit vector): with c_E > 0 the director turns
+//!               towards u (positive dielectric anisotropy), with c_E < 0 away from it.
+//!               For Q = S(n⊗n − I/3) this is −½·c_E·S·(u·n)² + const, i.e. ε0·Δε·E² = c_E·S
+//!               in the energy unit of the model.
+//! The gradient flow is ∂Q/∂t = −δF/δQ, made symmetric and traceless.
 
 use ndarray::{Array3, Array4, Axis, Zip};
 
@@ -24,51 +26,52 @@ pub struct QParams {
     pub a: f64,
     pub b: f64,
     pub c: f64,
+    /// elastic length ξ (same unit as the grid spacings)
+    pub xi: f64,
+    /// grid spacings (hz, hy, hx)
+    pub h: [f64; 3],
+    /// L2/L1 and L3/L1 (both 0: one elastic constant)
     pub l2: f64,
     pub l3: f64,
+    /// chiral wavenumber q0 = 2π/pitch (1/length; 0: nematic)
+    pub q0: f64,
     /// external field: unit direction and coupling c_E (0: no field)
     pub field_dir: [f64; 3],
     pub field_coupling: f64,
-    pub xi: f64,      // elastic length ξ (same unit as the grid spacings)
-    pub h: [f64; 3],  // grid spacings (hz, hy, hx)
-    pub q0: f64, // chiral wavenumber q0 = 2π/pitch (1/length; 0: nematic)
 }
 
 impl QParams {
+    /// One elastic constant (K11 = K22 = K33).
     pub fn new(a: f64, b: f64, c: f64, xi: f64, h: [f64; 3]) -> QParams {
-        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0, field_dir: [0.0, 0.0, 1.0], field_coupling: 0.0, q0: 0.0 }
+        QParams { a, b, c, xi, h, l2: 0.0, l3: 0.0, q0: 0.0, field_dir: [0.0, 0.0, 1.0], field_coupling: 0.0 }
     }
 
-    /// Sets l2, l3 from K11 : K22 : K33 (any unit, only ratios matter).
+    /// Sets l2 and l3 so that the splay, twist and bend constants have the ratios
+    /// K11 : K22 : K33 (any unit; only the ratios matter here).
     pub fn with_frank(mut self, k11: f64, k22: f64, k33: f64) -> QParams {
-        let s = self.s_eq();                 // order parameter S of the uniform nematic
-        let l1 = 3.0 * k22 - k11 + k33;      // ∝ L1 (the 1/(6S²) cancels in the ratios)
+        let s = self.s_eq();
+        let l1 = 3.0 * k22 - k11 + k33; // ∝ L1 (common factor 1/(6S²) cancels)
         self.l2 = 6.0 * (k11 - k22) / l1;
         self.l3 = 3.0 * (k33 - k11) / (s * l1);
         self
     }
-    
-    /// K11, K22, K33 in units of 2S²L1 (so the one-constant model gives [1, 1, 1]).
-    pub fn frank(&self) -> [f64; 3] { 
+
+    /// K11, K22, K33 in units of the twist-free value 2S²L1 (inverse of `with_frank`).
+    pub fn frank(&self) -> [f64; 3] {
         let s = self.s_eq();
-        let k11 = 1.0 + self.l2 / 2.0 - s * self.l3 / 3.0;
-        let k22 = 1.0 - s * self.l3 / 3.0;
-        let k33 = 1.0 + self.l2 / 2.0 + 2.0 * s * self.l3 / 3.0;
-        [k11, k22, k33]  
+        let (l2, l3) = (self.l2, self.l3);
+        [1.0 + l2 / 2.0 - s * l3 / 3.0, 1.0 - s * l3 / 3.0, 1.0 + l2 / 2.0 + 2.0 * s * l3 / 3.0]
     }
 
     /// Scalar order parameter of the uniform nematic, Q = S(n⊗n − I/3).
     pub fn s_eq(&self) -> f64 {
-        let (a, b, c) = (self.a, self.b, self.c);
-        (b + (b*b - 24.0 * a * c).sqrt()) / (4.0 * c)
+        (self.b + (self.b * self.b - 24.0 * self.a * self.c).sqrt()) / (4.0 * self.c)
     }
 
-    /// Largest stable explicit time step.
-    pub fn max_dt(&self) -> f64 {
-        let k: f64 = self.h.iter().map(|h| 1.0 / (h * h)).sum();
-        let stiffest = 1.0 + self.l2.abs() + 2.0 * self.l3.abs() * self.s_eq();
-        let chiral = 2.0 * self.q0.abs() * self.xi * self.xi * k.sqrt();
-        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0 + chiral + self.field_coupling.abs())
+    /// A cholesteric: preferred helix with wavenumber q0 = 2π/pitch (sign = handedness).
+    pub fn with_chirality(mut self, q0: f64) -> QParams {
+        self.q0 = q0;
+        self
     }
 
     /// An external field along `direction` with coupling c_E (see the module notes).
@@ -79,7 +82,7 @@ impl QParams {
         self
     }
 
-    /// Field coupling c_E at the splay Freedericksz threshold of a cell of thickness d
+    /// Field coupling c_E at the splay Fréedericksz threshold of a cell of thickness d
     /// (planar anchoring, field along the normal, positive anisotropy): E_c = (π/d)√(K11/ε0Δε).
     pub fn freedericksz_coupling(&self, d: f64) -> f64 {
         let s = self.s_eq();
@@ -87,62 +90,14 @@ impl QParams {
         (std::f64::consts::PI / d).powi(2) * k11 / s
     }
 
-    /// A cholesteric: preferred helix with wavenumber q0 = 2π/pitch (1/length; 0: nematic), (sign = handedness).
-    pub fn with_chirality(mut self, q0: f64) -> QParams {
-        self.q0 = q0;
-        self
+    /// Largest stable explicit time step.
+    pub fn max_dt(&self) -> f64 {
+        let k: f64 = self.h.iter().map(|h| 1.0 / (h * h)).sum();
+        let stiffest = 1.0 + self.l2.abs() + 2.0 * self.l3.abs() * self.s_eq();
+        let chiral = 2.0 * self.q0.abs() * self.xi * self.xi * k.sqrt();
+        0.9 / (2.0 * stiffest * self.xi * self.xi * k + self.a.abs() + 1.0 + chiral + self.field_coupling.abs())
     }
 }
-
-/// Centred-difference gradient at a voxel, g[l][a][b] = ∂_l Q_ab (l = x, y, z): periodic in
-/// x and y, one-sided at the z walls.
-fn node_gradient(q: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
-    let (nz, ny, nx, _) = q.dim();
-    let [hz, hy, hx] = h;
-    let at = |k: usize, i: usize, j: usize| full(q.slice(ndarray::s![k, i, j, ..]).as_slice().unwrap());
-    let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
-    let pairs = [
-        (at(k, i, (j + 1) % nx), at(k, i, (j + nx - 1) % nx), if nx > 1 { 0.5 / hx } else { 0.0 }),
-        (at(k, (i + 1) % ny, j), at(k, (i + ny - 1) % ny, j), if ny > 1 { 0.5 / hy } else { 0.0 }),
-        (at(kp, i, j), at(km, i, j), if kp == km { 0.0 } else { 1.0 / ((kp - km) as f64 * hz) }),
-    ];
-    let mut g = [[[0.0; 3]; 3]; 3];
-    for (l, (p, m, w)) in pairs.iter().enumerate() {
-        for a in 0..3 {
-            for b in 0..3 {
-                g[l][a][b] = (p[a][b] - m[a][b]) * w;
-            }
-        }
-    }
-    g
-}
-
-/// Levi-Civita symbol as a constant
-const LEVI: [[[f64; 3]; 3]; 3] = [
-    [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
-    [[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-    [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-];
-
-/// −δF/δQ of the chiral term f = c·ε_ikl·Q_ij·∂kQ_lj, which is −2c·ε_akl·∂kQ_lb
-/// (before the symmetric traceless projection).
-fn chiral_force(g: &[[[f64; 3]; 3]; 3], c: f64) -> [[f64; 3]; 3] {
-    let mut t = [[0.0; 3]; 3];
-    for a in 0..3 {
-        for b in 0..3 {
-            let mut s = 0.0;
-            for k in 0..3 {
-                for l in 0..3 {
-                    s += LEVI[a][k][l] * g[k][l][b];
-                    
-                }
-            }
-            t[a][b] = -2.0 * c * s; 
-        }
-    }
-    t
-}
-
 
 /// Full 3x3 matrix from the 5 stored components.
 fn full(q: &[f64]) -> [[f64; 3]; 3] {
@@ -170,38 +125,85 @@ fn bulk_force(q: &[f64], p: &QParams) -> [f64; 5] {
     [-g(0, 0), -g(0, 1), -g(0, 2), -g(1, 1), -g(1, 2)]
 }
 
-/// Symmetric traceless part of a 3x3 matrix, as 5 components (xx, xy, xz, yy, yz).
+/// Centred-difference gradient at a voxel, g[l][a][b] = ∂_l Q_ab (l = x, y, z): periodic in
+/// x and y, one-sided at the z walls.
+fn node_gradient(q: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[[f64; 3]; 3]; 3] {
+    let (nz, ny, nx, _) = q.dim();
+    let [hz, hy, hx] = h;
+    let at = |k: usize, i: usize, j: usize| full(q.slice(ndarray::s![k, i, j, ..]).as_slice().unwrap());
+    let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
+    let pairs = [
+        (at(k, i, (j + 1) % nx), at(k, i, (j + nx - 1) % nx), if nx > 1 { 0.5 / hx } else { 0.0 }),
+        (at(k, (i + 1) % ny, j), at(k, (i + ny - 1) % ny, j), if ny > 1 { 0.5 / hy } else { 0.0 }),
+        (at(kp, i, j), at(km, i, j), if kp == km { 0.0 } else { 1.0 / ((kp - km) as f64 * hz) }),
+    ];
+    let mut g = [[[0.0; 3]; 3]; 3];
+    for (l, (p, m, w)) in pairs.iter().enumerate() {
+        for a in 0..3 {
+            for b in 0..3 {
+                g[l][a][b] = (p[a][b] - m[a][b]) * w;
+            }
+        }
+    }
+    g
+}
+
+const LEVI: [[[f64; 3]; 3]; 3] = [
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+    [[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+];
+
+/// −δF/δQ of the chiral term f = c·ε_ikl·Q_ij·∂kQ_lj, which is −2c·ε_akl·∂kQ_lb
+/// (before the symmetric traceless projection).
+fn chiral_force(g: &[[[f64; 3]; 3]; 3], c: f64) -> [[f64; 3]; 3] {
+    let mut t = [[0.0; 3]; 3];
+    for a in 0..3 {
+        for b in 0..3 {
+            let mut s = 0.0;
+            for k in 0..3 {
+                for l in 0..3 {
+                    s += LEVI[a][k][l] * g[k][l][b];
+                }
+            }
+            t[a][b] = -2.0 * c * s;
+        }
+    }
+    t
+}
+
+/// Symmetric traceless part of a 3x3 matrix, as 5 components.
 fn project(g: &[[f64; 3]; 3]) -> [f64; 5] {
-    let tr = g[0][0] + g[1][1] + g[2][2];
-    let d = |i: usize, j: usize| {
-        let delta = if i == j { tr / 3.0 } else { 0.0 };
-        0.5 * (g[i][j] + g[j][i]) - delta
-    };
-    [d(0, 0), d(0, 1), d(0, 2), d(1, 1), d(1, 2)]
+    let tr = (g[0][0] + g[1][1] + g[2][2]) / 3.0;
+    let s = |i: usize, j: usize| 0.5 * (g[i][j] + g[j][i]) - if i == j { tr } else { 0.0 };
+    [s(0, 0), s(0, 1), s(0, 2), s(1, 1), s(1, 2)]
 }
 
 /// The L2 and L3 terms on the grid's *cells* (the boxes between 8 neighbouring voxels).
-/// In each cell, Q and ∇Q come from its 8 corners (Q: the average; ∂xQ: the average of the
-/// 4 differences along x, ...), so the cell energy f23·V is a function of the 8 corners.
-/// Returns, per cell:
+///
+/// In each cell, Q and ∇Q are taken from its 8 corners (Q: the average; ∂xQ: the average of
+/// the 4 differences along x, and so on), and the cell's energy f23·V is a function of
+/// those 8 corner values. Returns, per cell, what each corner needs to get −∂E/∂Q:
 ///   [0..9)   F_ab = ∂f/∂Q_ab = L3/2·∂aQcd·∂bQcd
 ///   [9..36)  Π_kab = ∂f/∂(∂kQab) = L2·δkb·∂mQam + L3·Qkl·∂lQab, at 9 + k·9 + a·3 + b
-/// Cells wrap around in x and y; in z there are nz − 1 of them (none outside the walls).
+/// Cells wrap around in x and y; in z there are nz − 1 of them (no cells outside the walls).
 fn cell_terms(q: &Array4<f64>, p: &QParams) -> Array4<f64> {
     let (nz, ny, nx, _) = q.dim();
     let [hz, hy, hx] = p.h;
-    let (l2, l3) = (p.l2 * p.xi*p.xi, p.l3 * p.xi*p.xi);
+    let (l2, l3) = (p.l2 * p.xi * p.xi, p.l3 * p.xi * p.xi);
     let mut out = Array4::zeros((nz - 1, ny, nx, 36));
     Zip::indexed(out.lanes_mut(Axis(3))).par_for_each(|(k, i, j), mut o| {
+        // corners: dz, dy, dx ∈ {0, 1}
         let corner = |dz: usize, dy: usize, dx: usize| {
             full(q.slice(ndarray::s![k + dz, (i + dy) % ny, (j + dx) % nx, ..]).as_slice().unwrap())
         };
         let mut m = [[0.0; 3]; 3];
-        let mut g = [[[0.0; 3]; 3]; 3];
+        let mut g = [[[0.0; 3]; 3]; 3]; // g[l][a][b] = ∂l Q_ab, l = x, y, z
         for dz in 0..2 {
             for dy in 0..2 {
                 for dx in 0..2 {
                     let c = corner(dz, dy, dx);
+                    // sign of this corner in the difference along x, y, z
                     let sign = [dx as f64 * 2.0 - 1.0, dy as f64 * 2.0 - 1.0, dz as f64 * 2.0 - 1.0];
                     let inv_h = [1.0 / hx, 1.0 / hy, 1.0 / hz];
                     for a in 0..3 {
@@ -236,7 +238,7 @@ fn cell_terms(q: &Array4<f64>, p: &QParams) -> Array4<f64> {
     out
 }
 
-/// −(1/V)·∂E23/∂Q at voxel (k, i, j), gathered from the (up to 8) cells it is a corner of,
+/// −(1/V)·∂E23/∂Q at voxel (k, i, j), from the (up to 8) cells it is a corner of,
 /// as a full matrix (not yet symmetric traceless). V is the voxel's share of cell volume:
 /// a whole voxel inside, half a voxel on a z wall.
 fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) -> [[f64; 3]; 3] {
@@ -246,7 +248,7 @@ fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) ->
     let mut t = [[0.0; 3]; 3];
     let mut share = 0.0;
     for dz in 0..2 {
-        // the cell below (dz = 0) or above (dz = 1) us in z; none outside the walls
+        // the cell below (dz = 0) or above (dz = 1) the voxel in z; none outside the walls
         if (dz == 0 && k == 0) || (dz == 1 && k == ncz) {
             continue;
         }
@@ -255,7 +257,7 @@ fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) ->
             for dx in 0..2 {
                 let ci = if dy == 0 { (i + ny - 1) % ny } else { i };
                 let cj = if dx == 0 { (j + nx - 1) % nx } else { j };
-                // in a cell below us we are its high corner (+), above us its low one (−)
+                // our corner in that cell: the high one (+) if the cell lies below us
                 let sign = [
                     if dx == 0 { 1.0 } else { -1.0 },
                     if dy == 0 { 1.0 } else { -1.0 },
@@ -264,8 +266,8 @@ fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) ->
                 let c = cells.slice(ndarray::s![ck, ci, cj, ..]);
                 for a in 0..3 {
                     for b in 0..3 {
-                        let mut d = c[a * 3 + b] / 8.0;           // ∂(cell Q)/∂(our Q) = 1/8
-                        for l in 0..3 {                            // ∂(cell ∂lQ)/∂(our Q) = ±1/(4h)
+                        let mut d = c[a * 3 + b] / 8.0;
+                        for l in 0..3 {
                             d += c[9 + l * 9 + a * 3 + b] * sign[l] * inv_h[l] / 4.0;
                         }
                         t[a][b] -= d;
@@ -283,12 +285,12 @@ fn cell_force(cells: &Array4<f64>, k: usize, i: usize, j: usize, h: [f64; 3]) ->
     t
 }
 
-/// Weak anchoring: every voxel with rate > 0 is pulled towards its preferred tensor,
-/// with the extra force -rate * (Q - Q_0).
+/// Weak (finite-strength) anchoring: every voxel with rate > 0 is pulled towards its
+/// preferred tensor, with the extra force −rate·(Q − Q0).
 ///
 /// A surface energy W_Q/2·tr(Q − Q0)² per area on a wall voxel, which owns half a voxel
-/// (thickness h/2), gives rate = W_Q/(h/2). With L1 = ξ², b = ξ²/W_Q, so
-/// rate = 2ξ²/(b·h): b → 0 is strong anchoring, b → ∞ no anchoring.
+/// (thickness h/2), gives rate = W_Q/(h/2). With L1 = ξ², the extrapolation length is
+/// b = ξ²/W_Q, so rate = 2ξ²/(b·h): b → 0 is strong anchoring, b → ∞ no anchoring.
 pub struct Anchoring {
     /// preferred Q (nz, ny, nx, 5)
     pub q0: Array4<f64>,
@@ -299,9 +301,8 @@ pub struct Anchoring {
 impl Anchoring {
     /// Largest stable time step with this anchoring added to `p`.
     pub fn max_dt(&self, p: &QParams) -> f64 {
-        let largest_rate = self.rate.iter().cloned().fold(0.0, f64::max);
-        let d = 0.9 / p.max_dt();
-        0.9 / (d + largest_rate)
+        let strongest = self.rate.iter().cloned().fold(0.0, f64::max);
+        0.9 / (0.9 / p.max_dt() + strongest)
     }
 }
 
@@ -309,13 +310,19 @@ impl Anchoring {
 /// Voxels where `fixed` is true keep their value (anchoring, solid objects).
 /// Periodic in x and y; in z the first and last layers must be fixed (the cell walls).
 /// Returns the largest change of any component in the last step (a convergence measure).
+pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, steps: usize) -> f64 {
+    relax_anchored(q, fixed, None, p, dt, steps)
+}
+
+/// Like `relax`, with optional weak anchoring. A wall layer that is not fixed must be
+/// anchored (or it is a free surface, with zero elastic torque).
 pub fn relax_anchored(
     q: &mut Array4<f64>,
     fixed: &Array3<bool>,
-    anchoring: Option<&Anchoring>, 
-    p: &QParams, 
-    dt: f64, 
-    steps: usize
+    anchoring: Option<&Anchoring>,
+    p: &QParams,
+    dt: f64,
+    steps: usize,
 ) -> f64 {
     let (nz, ny, nx, _) = q.dim();
     let [hz, hy, hx] = p.h;
@@ -328,16 +335,17 @@ pub fn relax_anchored(
             let cur = &*q;
             let cells = if three { cell_terms(cur, p) } else { Array4::zeros((1, 1, 1, 36)) };
             Zip::indexed(next.lanes_mut(Axis(3))).par_for_each(|(k, i, j), mut out| {
-                if fixed[[k, i, j]] { return; }
+                if fixed[[k, i, j]] {
+                    return;
+                }
                 let (kp, km) = ((k + 1).min(nz - 1), k.saturating_sub(1));
                 let (ip, im) = ((i + 1) % ny, (i + ny - 1) % ny);
-                let (jp, jm) = ((j + 1) % nx, (j + ny - 1) % nx);
+                let (jp, jm) = ((j + 1) % nx, (j + nx - 1) % nx);
                 let here = cur.slice(ndarray::s![k, i, j, ..]);
                 let mut force = bulk_force(here.as_slice().unwrap(), p);
                 if p.field_coupling != 0.0 {
                     let u = p.field_dir;
-                    let c_e = p.field_coupling;
-                    let uu: [[f64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| 0.5 * c_e * u[a] * u[b]));
+                    let uu: [[f64; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| 0.5 * p.field_coupling * u[a] * u[b]));
                     let e = project(&uu);
                     for c in 0..5 {
                         force[c] += e[c];
@@ -357,19 +365,22 @@ pub fn relax_anchored(
                         force[c] += e[c];
                     }
                 }
+                // a voxel on a z wall owns only half a voxel of volume (the cells are inside),
+                // so the elastic force through its one z neighbour counts twice
                 let wall_z = if k == 0 || k == nz - 1 { 2.0 } else { 1.0 };
                 for c in 0..5 {
                     let q0 = cur[[k, i, j, c]];
                     let lap = wall_z * wz * (cur[[kp, i, j, c]] + cur[[km, i, j, c]] - 2.0 * q0)
-                            + wy * (cur[[k, ip, j, c]] + cur[[k, im, j, c]] - 2.0 * q0)
-                            + wx * (cur[[k, i, jp, c]] + cur[[k, i, jm, c]] - 2.0 * q0);
+                        + wy * (cur[[k, ip, j, c]] + cur[[k, im, j, c]] - 2.0 * q0)
+                        + wx * (cur[[k, i, jp, c]] + cur[[k, i, jm, c]] - 2.0 * q0);
+                    // (only where rate > 0: elsewhere q0 may be anything, even NaN)
                     let pull = match anchoring {
                         Some(an) if an.rate[[k, i, j]] > 0.0 => {
                             -an.rate[[k, i, j]] * (q0 - an.q0[[k, i, j, c]])
-                        },
+                        }
                         _ => 0.0,
                     };
-                    out[c] = q0 + dt* (lap + force[c] + pull);
+                    out[c] = q0 + dt * (lap + force[c] + pull);
                 }
             });
         }
@@ -379,16 +390,11 @@ pub fn relax_anchored(
     change
 }
 
-/// Wrapper for the previous version of relax and added the anchoring to the system.
-pub fn relax(q: &mut Array4<f64>, fixed: &Array3<bool>, p: &QParams, dt: f64, steps:usize) -> f64 {
-    relax_anchored(q, fixed, None, p, dt, steps)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::FRAC_PI_3;
     use std::f64::consts::PI;
+    use std::f64::consts::FRAC_PI_3;
 
     fn params(h: f64) -> QParams {
         QParams::new(-1.0, 1.0, 4.0, h, [h, h, h])
@@ -472,6 +478,7 @@ mod tests {
         }
     }
 
+    // 5CB at room temperature, roughly (pN)
     const K5CB: [f64; 3] = [6.4, 3.0, 10.0];
 
     #[test]
@@ -496,7 +503,7 @@ mod tests {
 
     #[test]
     fn pure_twist_stays_linear_with_three_constants() {
-        // pure twist has no splay or bend, so K11 and K33 cannot change the profile.
+        // a pure twist has no splay or bend, so K11 and K33 cannot bend the profile.
         // (more steps: K22 is the softest constant but dt is set by the stiffest)
         let p = params(1.0).with_frank(K5CB[0], K5CB[1], K5CB[2]);
         let nz = 21;
@@ -513,7 +520,7 @@ mod tests {
     }
 
     /// Frank theory of a splay–bend cell, n = (cos θ, 0, sin θ):
-    /// (K11 cos²θ + K33 sin²θ)·θ'² = const  ⇒  z(θ) ∝ ∫ √(K11 cos²θ + K33 sin²θ) dθ
+    /// (K11 cos²θ + K33 sin²θ)·θ'² = const, so z(θ) ∝ ∫ √(K11 cos²θ + K33 sin²θ) dθ.
     fn frank_z(theta: f64, k11: f64, k33: f64) -> f64 {
         let n = 2000;
         let dt = theta / n as f64;
@@ -521,28 +528,38 @@ mod tests {
         (0..n).map(|m| g((m as f64 + 0.5) * dt) * dt).sum()
     }
 
+    fn hybrid_profile(p: &QParams, nz: usize, total: f64) -> Vec<f64> {
+        let (mut q, fixed) = cell(nz, [1.0, 0.0, 0.0], [total.cos(), 0.0, total.sin()], p);
+        let change = relax(&mut q, &fixed, p, p.max_dt(), 40_000);
+        assert!(change < 1e-9, "not converged: {}", change);
+        (0..nz)
+            .map(|k| {
+                let (xx, xz, yy) = (q[[k, 0, 0, 0]], q[[k, 0, 0, 2]], q[[k, 0, 0, 3]]);
+                0.5 * (2.0 * xz).atan2(2.0 * xx + yy)
+            })
+            .collect()
+    }
+
     #[test]
     fn splay_bend_cell_follows_frank_theory() {
+        // K33 = 3 K11: the director bends less where bending is expensive (large θ),
+        // so θ(z) is no longer linear
         let (k11, k22, k33) = (1.0, 1.0, 3.0);
         let p = params(1.0).with_frank(k11, k22, k33);
-        let (nz, total) = (21, 1.2_f64);
-        let (mut q, fixed) = cell(nz, [1.0, 0.0, 0.0], [total.cos(), 0.0, total.sin()], &p);
-        let change = relax(&mut q, &fixed, &p, p.max_dt(), 40_000);
-        assert!(change < 1e-9, "not converged: {}", change);
+        let (nz, total) = (21, 1.2);
+        let theta = hybrid_profile(&p, nz, total);
         let mut off_linear: f64 = 0.0;
         for k in 0..nz {
-            let (xx, xz, yy) = (q[[k, 0, 0, 0]], q[[k, 0, 0, 2]], q[[k, 0, 0, 3]]);
-            let theta = 0.5 * (2.0 * xz).atan2(2.0 * xx + yy);
             let z = k as f64 / (nz - 1) as f64;
-            let z_frank = frank_z(theta, k11, k33) / frank_z(total, k11, k33);
+            let z_frank = frank_z(theta[k], k11, k33) / frank_z(total, k11, k33);
             assert!((z - z_frank).abs() < 1e-2, "layer {}: z {} vs Frank {}", k, z, z_frank);
-            off_linear = off_linear.max((theta - total * z).abs());
+            off_linear = off_linear.max((theta[k] - total * z).abs());
         }
         assert!(off_linear > 0.05, "profile is (almost) linear: {}", off_linear);
     }
 
-    /// One-constant twist cell: bottom (last layer) strongly along x, top (layer 0) weakly
-    /// anchored at φ0 with extrapolation length b. Returns the top twist angle.
+    /// One-constant twist cell: the bottom (last layer) strongly anchored along x, the top
+    /// (layer 0) weakly anchored at φ0 with extrapolation length b.
     fn weak_twist(b: f64, phi0: f64, nz: usize) -> f64 {
         let p = params(1.0);
         let s = p.s_eq();
@@ -567,7 +584,7 @@ mod tests {
 
     #[test]
     fn weak_anchoring_follows_rapini_papoulias() {
-        // torque balance at the weak wall (linear twist over d):
+        // torque balance at the weak wall (one constant, linear twist over thickness d):
         //   K φt/d = W/2 · sin 2(φ0 − φt)   ⇔   b φt/d = ½ sin 2(φ0 − φt)
         let (nz, phi0, b) = (21, FRAC_PI_3, 5.0);
         let d = (nz - 1) as f64;
@@ -581,10 +598,11 @@ mod tests {
     fn anchoring_strength_interpolates_between_limits() {
         let (nz, phi0) = (21, FRAC_PI_3);
         assert!((weak_twist(0.05, phi0, nz) - phi0).abs() < 1e-2);  // b ≪ d: almost strong
-        assert!(weak_twist(1e4, phi0, nz).abs() < 1e-2);           // b ≫ d: hardly anchored
+        assert!(weak_twist(1e4, phi0, nz).abs() < 1e-2);           // b → ∞: no anchoring
     }
 
-    /// Planar cell (x at both walls), interior seeded with a profile n(k), relaxed.
+    /// Planar cell (x at both walls), interior seeded with a profile n(k); returns the
+    /// relaxed (Qxx, Qxy, Qxz, Qyy) per layer at one column.
     fn seeded_cell(p: &QParams, nz: usize, seed: impl Fn(usize) -> [f64; 3], steps: usize) -> Array4<f64> {
         let (mut q, fixed) = cell(nz, [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], p);
         let s = p.s_eq();
@@ -677,4 +695,5 @@ mod tests {
         assert!((phi[nz / 2] - PI / 2.0).abs() < 0.03, "middle layer: {}", phi[nz / 2]);
         assert!((phi[nz - 1] - PI).abs() < 1e-9);
     }
+
 }

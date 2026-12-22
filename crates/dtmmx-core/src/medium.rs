@@ -4,6 +4,10 @@
 //! as in Berreman's 6x6 formulation (and dtmm2's "general" auxiliary matrix).
 //! For an isotropic chiral (Pasteur) medium ρ' = iκ·I, ρ = −iκ·I: the eigenwaves are
 //! circularly polarized with indices √(εμ) ± κ, and a linear polarization rotates by κ·k0·d.
+//!
+//! The Berreman matrix follows from Maxwell's equations curl E = i·B, curl H̃ = −i·D (lengths
+//! in units of 1/k0, fields ∝ exp(i(kx·x + ky·y) − iωt)): the z components give two linear
+//! equations for (Ez, Hz), and the transverse ones the 4x4 system for m = (Ex, Hy, Ey, Hx).
 
 use crate::modes::eigensystem_of;
 use crate::smatrix::SMatrix;
@@ -12,7 +16,7 @@ use crate::{Epsilon, Mat4, C, ZERO};
 
 type M3 = [[C; 3]; 3];
 
-/// A homogeneous linear modium.
+/// A homogeneous linear medium.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Medium {
     pub eps: M3,
@@ -47,9 +51,9 @@ impl Medium {
         Medium { eps: s(eps), mu: s(mu), rho: [[ZERO; 3]; 3], rhop: [[ZERO; 3]; 3] }
     }
 
-    /// Isotropic chiral (otically active) medium of index n and chirality k.
+    /// Isotropic chiral (optically active) medium of index n and chirality κ.
     pub fn chiral(n: C, kappa: f64) -> Self {
-        let mut m = Medium::magnetic(n*n, C::new(1.0, 0.0));
+        let mut m = Medium::magnetic(n * n, C::new(1.0, 0.0));
         for i in 0..3 {
             m.rhop[i][i] = C::new(0.0, kappa);
             m.rho[i][i] = C::new(0.0, -kappa);
@@ -76,14 +80,16 @@ impl Medium {
             }
             o
         };
-        // z equations (right-hand sides as rows), then solve the 2x2 system for Ez, Hz
+        // z equations:  Dz = −(kx·Hy − ky·Hx),   Bz = kx·Ey − ky·Ex
+        //   εzz·Ez + ρ'zz·Hz = −kx·Hy + ky·Hx − εzx·Ex − εzy·Ey − ρ'zx·Hx − ρ'zy·Hy
+        //   ρzz·Ez + μzz·Hz  =  kx·Ey − ky·Ex − ρzx·Ex − ρzy·Ey − μzx·Hx − μzy·Hy
         let r1 = lin(&[(-kx - rp[2][1], hy), (ky - rp[2][0], hx), (-e[2][0], ex), (-e[2][1], ey)]);
         let r2 = lin(&[(kx - r[2][1], ey), (-ky - r[2][0], ex), (-mu[2][0], hx), (-mu[2][1], hy)]);
         let (a, b, c, d) = (e[2][2], rp[2][2], r[2][2], mu[2][2]);
         let det = a * d - b * c;
         let ez = lin(&[(d / det, r1), (-b / det, r2)]);
         let hz = lin(&[(-c / det, r1), (a / det, r2)]);
-        // the transverse components of D and B
+        // the transverse field components of D and B
         let field = |m: &M3, i: usize, h: bool| -> Row {
             // E-like (h = false) or H-like (h = true) contribution m[i][·]·(x, y, z)
             let (x, y, z) = if h { (hx, hy, hz) } else { (ex, ey, ez) };
@@ -95,13 +101,13 @@ impl Medium {
         let bx = add(field(r, 0, false), field(mu, 0, true));
         let by = add(field(r, 1, false), field(mu, 1, true));
         let one = C::new(1.0, 0.0);
-        
-        [
+        let rows = [
             lin(&[(kx, ez), (one, by)]),  // Ex' = i(kx·Ez + By)
             lin(&[(ky, hz), (one, dx)]),  // Hy' = i(ky·Hz + Dx)
             lin(&[(ky, ez), (-one, bx)]), // Ey' = i(ky·Ez − Bx)
             lin(&[(kx, hz), (-one, dy)]), // Hx' = i(kx·Hz − Dy)
-        ]
+        ];
+        rows
     }
 }
 

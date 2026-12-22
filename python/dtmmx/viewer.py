@@ -1,15 +1,14 @@
 """Interactive microscope viewer (like dtmm's field viewer).
 
 The sample is computed once, for x- and y-polarized light, at every wavelength and
-condenser direction. The optics is linear, so the output for any polarizer angle is a 
+condenser direction. The optics is linear, so the output for any polarizer angle is a
 sum of those two results, and the analyzer, focus and objective aperture act only on the
 output fields. Moving a slider therefore costs a few FFTs, not a new simulation.
 
-    v = FieldViewer(sample, np.linespace(400, 700, 16), na_condenser=0.2)
-    v.show()    # matplotlib window with sliders
-    rgb = v.image*polarizer=0, analyzer=np.pi/2, focus=2000, na_objective=0.5)
+    v = FieldViewer(sample, np.linspace(400, 700, 16), na_condenser=0.2)
+    v.show()                     # matplotlib window with sliders
+    rgb = v.image(polarizer=0, analyzer=np.pi/2, focus=2000, na_objective=0.5)
 """
-
 import numpy as np
 
 from . import _core
@@ -26,11 +25,11 @@ class FieldViewer:
         for wl in self.wavelengths:
             dirs = illumination_directions(sample.shape, sample.pixelsize, wl, na_condenser, max_directions)
             inputs = [tilted_wave(sample.shape, sample.pixelsize, kx, ky, pol)
-                        for _, _, kx, ky in dirs for pol in (0.0, np.pi / 2)]
+                      for _, _, kx, ky in dirs for pol in (0.0, np.pi / 2)]
             outs = sample.outputs(inputs, wl, [d for d in dirs for _ in (0, 1)])
             self.fields.append(list(zip(outs[0::2], outs[1::2])))
-    
-    def intensity(self, k, polarizer=0.0, analyzer=np.pi/2, focus=0.0, na_objective=None):
+
+    def intensity(self, k, polarizer=0.0, analyzer=np.pi / 2, focus=0.0, na_objective=None):
         """Image (ny, nx) at wavelength index k."""
         a = np.array([np.cos(analyzer), np.sin(analyzer)])
         p = (np.cos(polarizer), np.sin(polarizer))
@@ -40,7 +39,7 @@ class FieldViewer:
             out = objective(out, self.sample.pixelsize, self.wavelengths[k], na_objective, focus, self.n_medium)
             total += abs(a[0] * out[0] + a[1] * out[1]) ** 2
         return total / len(self.fields[k])
-    
+
     def image(self, polarizer=0.0, analyzer=np.pi / 2, focus=0.0, na_objective=None, gain=1.0):
         """Colour image (ny, nx, 3), sRGB under D65 (a single wavelength gives grey)."""
         ny, nx = self.sample.shape

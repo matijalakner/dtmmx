@@ -1,42 +1,67 @@
+use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
+use dtmmx_core::smatrix::stack_rt_many;
+use std::sync::Arc;
 use dtmmx_core::stack::Layer;
 use dtmmx_core::Epsilon;
-use dtmmx_core::smatrix::stack_rt_many;
-use dtmmx_core::dispersion::{self as disp, stack_rt_dispersive, DLayer, Dispersion};
 use num_complex::Complex64 as C;
 use numpy::ndarray::{Array2, Array3, Axis};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray4, PyReadonlyArrayDyn};
 use numpy::PyReadonlyArray3 as PyRO3;
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadonlyArrayDyn};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::sync::Arc;
 
-/// Checks shapes and builds one Arrray2<Epsilon> per layer from a (nz, ny, nx 3, 3) tensor field.
-fn epsilon_layer_3d(
-    field: &numpy::ndarray::Array3<C>,
-    epsilon: PyReadonlyArrayDyn<'_, C>,
-) -> PyResult<Vec<Array2<Epsilon>>> {
-    let e = epsilon.as_array();
-    let (_, ny, nx) = field.dim();
-    let sh = e.shape();
-    if field.dim().0 != 2 || sh.len() != 5 || sh[3] != 3 || sh[4] != 3 || (sh[1], sh[2]) != (ny, nx) {
-        return Err(PyValueError::new_err(format!(
-            "need field (2, ny, nx) and epsilon (nz, ny, nx, 3, 3) with the same ny, nx; got {:?} and {:?}",
-            field.shape(), sh
-        )));
-    }
-    Ok((0..sh[0])
-        .map(|k| {
-            Array2::from_shape_fn((ny, nx), |(i, j)| {
-                let mut t = [[C::new(0.0, 0.0); 3]; 3];
-                for a in 0..3 {
-                    for b in 0..3 {
-                        t[a][b] = e[[k, i, j, a, b]];
-                    }
-                }
-                Epsilon { t }
-            })
+/// Reflection and transmission amplitude matrices for each wavelength.
+///
+/// n_in, n_out: refractive indices of the covers (complex allowed for n_out, e.g. a metal;
+///              n_in must be real so that beta = n_in * sin(theta) is real)
+/// layers: list of (eps_principal [e1, e2, e3], (psi, theta, phi), thickness)
+/// Returns (R, T), each a complex numpy array of shape (n_wavelengths, 2, 2).
+#[pyfunction]
+fn stack_rt<'py>(
+    py: Python<'py>,
+    n_in: C,
+    layers: Vec<([C; 3], (f64, f64, f64), f64)>,
+    n_out: C,
+    wavelengths: PyReadonlyArray1<'py, f64>,
+    beta: f64,
+    phi: f64,
+) -> PyResult<(Bound<'py, PyArray3<C>>, Bound<'py, PyArray3<C>>)> {
+    let layers: Vec<Layer> = layers
+        .into_iter()
+        .map(|(e, (psi, theta, ph), d)| Layer {
+            eps: Epsilon::from_principal(e, psi, theta, ph),
+            thickness: d,
         })
-        .collect())
+        .collect();
+
+    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();
+    let n = wl.len();
+
+    // Release Python's lock while Rust computes, so other Python threads can run.
+    let (cin, cout) = (Epsilon::isotropic_complex(n_in), Epsilon::isotropic_complex(n_out));
+    let results = py.detach(|| stack_rt_many(&cin, &layers, &cout, &wl, beta, phi));
+
+    let mut r = Array3::<C>::zeros((n, 2, 2));
+    let mut t = Array3::<C>::zeros((n, 2, 2));
+    for (k, res) in results.into_iter().enumerate() {
+        let (rk, tk) = res.ok_or_else(|| {
+            PyValueError::new_err(format!("singular matrix at wavelength {}", wl[k]))
+        })?;
+        for i in 0..2 {
+            for j in 0..2 {
+                r[[k, i, j]] = rk[i][j];
+                t[[k, i, j]] = tk[i][j];
+            }
+        }
+    }
+    Ok((r.into_pyarray(py), t.into_pyarray(py)))
+}
+
+/// The four eigenvalues kz (ordered p+, p-, s+, s-) of a medium.
+#[pyfunction]
+fn eigenvalues(eps: [C; 3], angles: (f64, f64, f64), beta: f64, phi: f64) -> [C; 4] {
+    let e = Epsilon::from_principal(eps, angles.0, angles.1, angles.2);
+    dtmmx_core::modes::eigensystem(&e, beta, phi).0
 }
 
 /// A dispersion model n(λ), wavelength in nm.
@@ -101,64 +126,6 @@ impl PyMaterial {
     fn uniaxial(no: PyDispersion, ne: PyDispersion) -> Self {
         PyMaterial { inner: disp::Material::uniaxial(no.inner, ne.inner) }
     }
-}
-
-/// sRGB colours of spectra under D65 illumination.
-///
-/// wavelengths: equally spaced, in nm, shape (n,)
-/// spectra:     transmittance or reflectance, shape (m, n), one spectrum per row
-/// Returns an array of shape (m, 3) with sRGB values in [0, 1].
-#[pyfunction]
-fn spectrum_to_rgb<'py>(
-    py: Python<'py>,
-    wavelengths: PyReadonlyArray1<'py, f64>,
-    spectra: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let wl = wavelengths.as_slice()?;
-    let spec = spectra.as_array();
-    if spec.ncols() != wl.len() {
-        return Err(PyValueError::new_err(format!(
-            "spectra have {} columns but there are {} wavelengths", spec.ncols(), wl.len()
-        )));
-    }
-    let mut out = Array2::<f64>::zeros((spec.nrows(), 3));
-    for (row, mut rgb) in spec.outer_iter().zip(out.axis_iter_mut(Axis(0))) {
-        let s: Vec<f64> = row.iter().copied().collect();
-        let c = dtmmx_core::color::xyz_to_srgb(dtmmx_core::color::spectrum_to_xyz(wl, &s));
-        for k in 0..3 {
-            rgb[k] = c[k];
-        }
-    }
-    Ok(out.into_pyarray(py))
-}
-
-/// Reflection and transmission amplitude matrices for each wavelength.
-///
-/// layers: list of (eps_principal [e1, e2, e3], (psi, theta, phi), thickness)
-/// Returns (R, T), each a complex numpy array of shape (n_wavelengths, 2, 2).
-#[pyfunction]
-fn stack_rt<'py>(
-    py: Python<'py>,
-    n_in: C,
-    layers: Vec<([C; 3], (f64, f64, f64), f64)>,
-    n_out: C,
-    wavelengths: PyReadonlyArray1<'py, f64>,
-    beta: f64,
-    phi: f64,
-) -> PyResult<(Bound<'py, PyArray3<C>>, Bound<'py, PyArray3<C>>)> {
-    // Python tuples → your Layer structs
-    let layers: Vec<Layer> = layers
-        .into_iter()
-        .map(|(e, (psi, theta, ph), d)| Layer {
-            eps: Epsilon::from_principal(e, psi, theta, ph),
-            thickness: d,
-        })
-        .collect();
-
-    let wl: Vec<f64> = wavelengths.as_slice()?.to_vec();           // copy, so Rust can use it after releasing Python's lock
-    let (cin, cout) = (Epsilon::isotropic_complex(n_in), Epsilon::isotropic_complex(n_out));
-    let results = py.detach(|| stack_rt_many(&cin, &layers, &cout, &wl, beta, phi));
-    to_arrays(py, &wl, results)
 }
 
 /// R and T for dispersive materials.
@@ -228,7 +195,7 @@ fn stack_rt_director<'py>(
     beta: f64,
     phi: f64,
 ) -> PyResult<(Bound<'py, PyArray3<C>>, Bound<'py, PyArray3<C>>)> {
-    let dir = director.as_array(); // ArrayView2 of numpy's memory, no copy
+    let dir = director.as_array();
     if dir.ncols() != 3 {
         return Err(PyValueError::new_err(format!(
             "director must have shape (nz, 3), got {:?}", dir.shape()
@@ -239,6 +206,35 @@ fn stack_rt_director<'py>(
     let (cin, cout) = (Epsilon::isotropic_complex(n_in), Epsilon::isotropic_complex(n_out));
     let results = py.detach(|| stack_rt_many(&cin, &layers, &cout, &wl, beta, phi));
     to_arrays(py, &wl, results)
+}
+
+/// sRGB colours of spectra under D65 illumination.
+///
+/// wavelengths: equally spaced, in nm, shape (n,)
+/// spectra:     transmittance or reflectance, shape (m, n), one spectrum per row
+/// Returns an array of shape (m, 3) with sRGB values in [0, 1].
+#[pyfunction]
+fn spectrum_to_rgb<'py>(
+    py: Python<'py>,
+    wavelengths: PyReadonlyArray1<'py, f64>,
+    spectra: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let wl = wavelengths.as_slice()?;
+    let spec = spectra.as_array();
+    if spec.ncols() != wl.len() {
+        return Err(PyValueError::new_err(format!(
+            "spectra have {} columns but there are {} wavelengths", spec.ncols(), wl.len()
+        )));
+    }
+    let mut out = Array2::<f64>::zeros((spec.nrows(), 3));
+    for (row, mut rgb) in spec.outer_iter().zip(out.axis_iter_mut(Axis(0))) {
+        let s: Vec<f64> = row.iter().copied().collect();
+        let c = dtmmx_core::color::xyz_to_srgb(dtmmx_core::color::spectrum_to_xyz(wl, &s));
+        for k in 0..3 {
+            rgb[k] = c[k];
+        }
+    }
+    Ok(out.into_pyarray(py))
 }
 
 /// 2x2 Jones matrices (acting on Ex, Ey) of a director profile, neglecting reflections.
@@ -310,7 +306,7 @@ fn propagate_scalar<'py>(
 #[allow(clippy::too_many_arguments)]
 fn propagate_vector<'py>(
     py: Python<'py>,
-    field: PyRO3<'py, C>,
+    field: PyReadonlyArray3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     eps: [C; 3],
@@ -319,9 +315,7 @@ fn propagate_vector<'py>(
 ) -> PyResult<Bound<'py, PyArray3<C>>> {
     let mut f = field.as_array().to_owned();
     if f.dim().0 != 2 {
-        return Err(PyValueError::new_err(format!(
-            "field must have shape (2, ny, nx), got {:?}", f.shape()
-        )));
+        return Err(PyValueError::new_err(format!("field must have shape (2, ny, nx), got {:?}", f.shape())));
     }
     let e = Epsilon::from_principal(eps, angles.0, angles.1, angles.2);
     let ok = py.detach(|| dtmmx_core::diffraction::propagate_vector(&mut f, pixelsize, wavelength, &e, dz));
@@ -338,15 +332,15 @@ fn propagate_vector<'py>(
 /// director:  array (nz, ny, nx, 3), layer by layer from the input side, each `dz` thick
 /// no, ne:    ordinary and extraordinary refractive indices
 /// beta, phi: direction of the incoming beam (0, 0 = normal incidence)
-/// betamax:   inside the sample, plane waves with beta >= betamax · n_low are removed
-///            (n_low: lowest index of the medium; default 0.9)
+/// betamax:   inside the sample, plane waves with beta >= betamax · n_low are removed, n_low
+///            being the lowest index of each layer's effective medium (default 0.9)
 /// Returns the field after the sample.
 #[pyfunction]
 #[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, beta = 0.0, phi = 0.0, betamax = 0.9))]
 #[allow(clippy::too_many_arguments)]
 fn propagate_director<'py>(
     py: Python<'py>,
-    field: PyRO3<'py, C>,
+    field: PyReadonlyArray3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     director: PyReadonlyArray4<'py, f64>,
@@ -362,8 +356,7 @@ fn propagate_director<'py>(
     let ok = py.detach(|| {
         let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
         dtmmx_core::diffraction::propagate_stack(
-            &mut f, pixelsize, wavelength, &refs, dz, beta, phi, true,
-            betamax,
+            &mut f, pixelsize, wavelength, &refs, dz, beta, phi, true, betamax,
         )
     });
     if !ok {
@@ -378,14 +371,15 @@ fn propagate_director<'py>(
 /// field:     incoming field (Ex, Ey), complex array (2, ny, nx)
 /// director:  (nz, ny, nx, 3), top layer first, each `dz` thick
 /// n_mirror:  complex refractive index of the mirror (e.g. silver)
-/// betamax:   plane waves with beta >= betamax are removed (default 0.9)
+/// betamax:   inside the sample, plane waves with beta >= betamax · n_low are removed
+///            (n_low: lowest index of the medium; default 0.9)
 /// Returns the reflected field (Ex, Ey) at the top of the sample.
 #[pyfunction]
 #[pyo3(signature = (field, pixelsize, wavelength, director, no, ne, dz, n_mirror, beta = 0.0, phi = 0.0, betamax = 0.9))]
 #[allow(clippy::too_many_arguments)]
 fn reflect_director<'py>(
     py: Python<'py>,
-    field: PyRO3<'py, C>,
+    field: PyReadonlyArray3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     director: PyReadonlyArray4<'py, f64>,
@@ -401,9 +395,7 @@ fn reflect_director<'py>(
     let layers = director_layers_3d(&f, director, no, ne)?;
     let mirror = Epsilon::isotropic_complex(n_mirror);
     let ok = py.detach(|| {
-        dtmmx_core::reflection::reflect_sample(
-            &mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax,
-        )
+        dtmmx_core::reflection::reflect_sample(&mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax)
     });
     if !ok {
         return Err(PyValueError::new_err("a mode matrix could not be inverted"));
@@ -437,147 +429,33 @@ fn director_layers_3d(
         .collect())
 }
 
-/// Like `propagate_director`, but with the dielectric tensor given in every voxel:
-/// epsilon has shape (nz, ny, nx, 3, 3), in the order the light meets the layers. This
-/// allows samples made of several materials (e.g. a liquid crystal between solid pillars).
-/// forward: True for light travelling down (+z), False for light travelling up (−z); for
-/// upward light give the layers bottom first.
-#[pyfunction]
-#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, beta = 0.0, phi = 0.0, betamax = 0.9, forward = true))]
-#[allow(clippy::too_many_arguments)]
-fn propagate_epsilon<'py>(
-    py: Python<'py>,
-    field: PyRO3<'py, C>,
-    pixelsize: f64,
-    wavelength: f64,
-    epsilon: PyReadonlyArrayDyn<'py, C>,
-    dz: f64,
-    beta: f64,
-    phi: f64,
-    betamax: f64,
-    forward: bool,
-) -> PyResult<Bound<'py, PyArray3<C>>> {
-    let mut f = field.as_array().to_owned();
-    let layers = epsilon_layer_3d(&f, epsilon)?;
-    let ok = py.detach(|| {
-        let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
-        dtmmx_core::diffraction::propagate_stack(&mut f, pixelsize, wavelength, &refs, dz, beta, phi, forward, betamax)
-    });
-    if !ok {
-        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+/// Checks shapes and builds one Array2<Epsilon> per layer from a (nz, ny, nx, 3, 3) tensor field.
+fn epsilon_layers_3d(
+    field: &numpy::ndarray::Array3<C>,
+    epsilon: PyReadonlyArrayDyn<'_, C>,
+) -> PyResult<Vec<Array2<Epsilon>>> {
+    let e = epsilon.as_array();
+    let (_, ny, nx) = field.dim();
+    let sh = e.shape();
+    if field.dim().0 != 2 || sh.len() != 5 || sh[3] != 3 || sh[4] != 3 || (sh[1], sh[2]) != (ny, nx) {
+        return Err(PyValueError::new_err(format!(
+            "need field (2, ny, nx) and epsilon (nz, ny, nx, 3, 3) with the same ny, nx; got {:?} and {:?}",
+            field.shape(), sh
+        )));
     }
-    Ok(f.into_pyarray(py))
-}
-
-/// Like `reflect_director`, but with the dielectric tensor given in every voxel
-/// (nz, ny, nx, 3, 3), top layer first; the mirror is under the bottom layer.
-#[pyfunction]
-#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, n_mirror, beta = 0.0, phi = 0.0, betamax = 0.9))]
-#[allow(clippy::too_many_arguments)]
-fn reflect_epsilon<'py>(
-    py: Python<'py>,
-    field: PyRO3<'py, C>,
-    pixelsize: f64,
-    wavelength: f64,
-    epsilon: PyReadonlyArrayDyn<'py, C>,
-    dz: f64,
-    n_mirror: C,
-    beta: f64,
-    phi: f64,
-    betamax: f64,
-) -> PyResult<Bound<'py, PyArray3<C>>> {
-    let mut f = field.as_array().to_owned();
-    let layers = epsilon_layer_3d(&f, epsilon)?;
-    let mirror = Epsilon::isotropic_complex(n_mirror);
-    let ok = py.detach(|| {
-        dtmmx_core::reflection::reflect_sample(&mut f, pixelsize, wavelength, &layers, dz, &mirror, beta, phi, betamax)
-    });
-    if !ok {
-        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
-    }
-    Ok(f.into_pyarray(py))
-}
-
-/// Relaxes a Q-tensor field (Landau–de Gennes, gradient flow).
-///
-/// q:      (nz, ny, nx, 5) float array of (Qxx, Qxy, Qxz, Qyy, Qyz); relaxed copy is returned
-/// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids)
-/// h:      grid spacings (hz, hy, hx); xi: elastic length, same unit
-/// a, b, c: bulk constants (dimensionless); steps: number of time steps
-/// frank:  (K11, K22, K33) in any unit (only ratios matter); None = one elastic constant
-/// anchor_q0, anchor_rate: weak anchoring, (nz, ny, nx, 5) preferred Q and (nz, ny, nx)
-///         pull rate (0 = none); a wall voxel must be fixed or have rate > 0
-/// field:  (direction (3,), coupling c_E): dielectric coupling −c_E/2·u·Q·u (None: no field)
-/// q0:     chiral wavenumber 2π/pitch, 1/(unit of h) (0: nematic; sign = handedness)
-/// Returns (q, change), change = largest change of any component in the last step.
-#[pyfunction]
-#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None,
-                    anchor_q0 = None, anchor_rate = None, field = None, q0 = 0.0))]
-#[allow(clippy::too_many_arguments)]
-fn relax_q<'py>(
-    py: Python<'py>,
-    q: PyReadonlyArray4<'py, f64>,
-    fixed: PyRO3<'py, bool>,
-    h: (f64, f64, f64),
-    xi: f64,
-    steps: usize,
-    a: f64,
-    b: f64,
-    c: f64,
-    frank: Option<(f64, f64, f64)>,
-    anchor_q0: Option<PyReadonlyArray4<'py, f64>>,
-    anchor_rate: Option<PyRO3<'py, f64>>,
-    field: Option<((f64, f64, f64), f64)>,
-    q0: f64,
-) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
-    let mut q = q.as_array().to_owned();
-    let fixed = fixed.as_array().to_owned();
-    let (nz, ny, nx, five) = q.dim();
-    if five != 5 || fixed.dim() != (nz, ny, nx) {
-        return Err(PyValueError::new_err("need q (nz, ny, nx, 5) and fixed (nz, ny, nx)"));
-    }
-    let anchoring = match (anchor_q0, anchor_rate) {
-        (None, None) => None,
-        (Some(q0), Some(rate)) => {
-            let an = dtmmx_core::relax::Anchoring {
-                q0: q0.as_array().to_owned(),
-                rate: rate.as_array().to_owned(),
-            };
-            if an.q0.dim() != q.dim() || an.rate.dim() != (nz, ny, nx) {
-                return Err(PyValueError::new_err("anchor_q0 must be shaped like q, anchor_rate like fixed"));
-            }
-            if an.rate.iter().any(|r| !(*r >= 0.0)) {
-                return Err(PyValueError::new_err("anchor_rate must be >= 0"));
-            }
-            Some(an)
-        }
-        _ => return Err(PyValueError::new_err("give both anchor_q0 and anchor_rate, or neither")),
-    };
-    let held = |k: usize, i: usize, j: usize| {
-        fixed[[k, i, j]] || anchoring.as_ref().is_some_and(|an| an.rate[[k, i, j]] > 0.0)
-    };
-    if (0..ny).any(|i| (0..nx).any(|j| !held(0, i, j) || !held(nz - 1, i, j))) {
-        return Err(PyValueError::new_err("the first and last layers must be fixed or anchored"));
-    }
-    let mut p = dtmmx_core::relax::QParams::new(a, b, c, xi, [h.0, h.1, h.2]);
-    if let Some((k11, k22, k33)) = frank {
-        if k11 <= 0.0 || k22 <= 0.0 || k33 <= 0.0 {
-            return Err(PyValueError::new_err("the Frank constants must be positive"));
-        }
-        p = p.with_frank(k11, k22, k33);
-    }
-    p = p.with_chirality(q0);
-    if let Some(((ux, uy, uz), coupling)) = field {
-        if ux * ux + uy * uy + uz * uz == 0.0 {
-            return Err(PyValueError::new_err("the field direction must not be zero."));
-        }
-        p = p.with_field([ux, uy, uz], coupling);
-    }
-    let dt = anchoring.as_ref().map_or(p.max_dt(), |an| an.max_dt(&p));
-    let change = py.detach(|| {
-        dtmmx_core::relax::relax_anchored(&mut q, &fixed, anchoring.as_ref(), &p, dt, steps)
-    });
-    Ok((q.into_pyarray(py), change))
+    Ok((0..sh[0])
+        .map(|k| {
+            Array2::from_shape_fn((ny, nx), |(i, j)| {
+                let mut t = [[C::new(0.0, 0.0); 3]; 3];
+                for a in 0..3 {
+                    for b in 0..3 {
+                        t[a][b] = e[[k, i, j, a, b]];
+                    }
+                }
+                Epsilon { t }
+            })
+        })
+        .collect())
 }
 
 fn eps33(e: PyReadonlyArray2<'_, C>) -> PyResult<Epsilon> {
@@ -593,13 +471,14 @@ fn eps33(e: PyReadonlyArray2<'_, C>) -> PyResult<Epsilon> {
 /// field:     (2, ny, nx) waves in A arriving at the interface
 /// eps_a, eps_b: (3, 3) dielectric tensors
 /// forward:   True: the waves travel +z (B below A); False: −z (B above A)
-/// Returns (transmitted, reflected): the field in B and the field reflected back into A.
+/// Returns (transmitted, reflected): the field in B (same direction) and the field
+/// reflected back into A (opposite direction), both at the interface.
 #[pyfunction]
 #[pyo3(signature = (field, pixelsize, wavelength, eps_a, eps_b, forward = true, betamax = 0.9))]
 #[allow(clippy::too_many_arguments)]
 fn interface<'py>(
     py: Python<'py>,
-    field: PyRO3<'py, C>,
+    field: PyReadonlyArray3<'py, C>,
     pixelsize: f64,
     wavelength: f64,
     eps_a: PyReadonlyArray2<'py, C>,
@@ -747,15 +626,30 @@ fn shg_columns<'py>(
     Ok(d)
 }
 
+/// Reference media (nz, 3, 3) from Python, one per layer, or None.
+fn reference_layers(reference: Option<PyReadonlyArray3<'_, C>>, nz: usize) -> PyResult<Option<Vec<Epsilon>>> {
+    let Some(r) = reference else { return Ok(None) };
+    let r = r.as_array();
+    if r.dim() != (nz, 3, 3) {
+        return Err(PyValueError::new_err(format!("reference must have shape ({nz}, 3, 3), not {:?}", r.dim())));
+    }
+    Ok(Some(
+        r.outer_iter()
+            .map(|e| Epsilon { t: std::array::from_fn(|a| std::array::from_fn(|b| e[[a, b]])) })
+            .collect(),
+    ))
+}
+
 /// Many incoming fields (e.g. the directions of a condenser) through the same sample at once:
 /// transmitted (mirror = None) or reflected off `mirror`. The diffraction matrices are shared
 /// between the fields and the fields run in parallel.
 ///
 /// fields: complex (D, 2, ny, nx); betas, phis: (D,) directions of the fields
 /// epsilon: (nz, ny, nx, 3, 3), top layer first
+/// reference: optional (nz, 3, 3) reference medium of every layer (default: the layer means)
 /// Returns the outgoing fields (D, 2, ny, nx) at the top (mirror) or bottom of the sample.
 #[pyfunction]
-#[pyo3(signature = (fields, pixelsize, wavelength, epsilon, dz, betas, phis, betamax = 0.9, mirror = None))]
+#[pyo3(signature = (fields, pixelsize, wavelength, epsilon, dz, betas, phis, betamax = 0.9, mirror = None, reference = None))]
 #[allow(clippy::too_many_arguments)]
 fn output_many<'py>(
     py: Python<'py>,
@@ -768,6 +662,7 @@ fn output_many<'py>(
     phis: PyReadonlyArray1<'py, f64>,
     betamax: f64,
     mirror: Option<C>,
+    reference: Option<PyReadonlyArray3<'py, C>>,
 ) -> PyResult<Bound<'py, numpy::PyArray4<C>>> {
     let all = fields.as_array();
     let (nd, two, ny, nx) = all.dim();
@@ -777,14 +672,16 @@ fn output_many<'py>(
     }
     let mut fs: Vec<Array3<C>> = (0..nd).map(|d| all.index_axis(Axis(0), d).to_owned()).collect();
     let probe = Array3::<C>::zeros((2, ny, nx));
-    let layers = epsilon_layer_3d(&probe, epsilon)?;
+    let layers = epsilon_layers_3d(&probe, epsilon)?;
+    let refs = reference_layers(reference, layers.len())?
+        .unwrap_or_else(|| layers.iter().map(dtmmx_core::diffraction::mean_epsilon).collect());
     let ok = py.detach(|| match mirror {
         None => {
-            let refs: Vec<&Array2<Epsilon>> = layers.iter().collect();
-            dtmmx_core::diffraction::propagate_stack_many(&mut fs, pixelsize, wavelength, &refs, dz, &b, &p, true, betamax)
+            let lr: Vec<&Array2<Epsilon>> = layers.iter().collect();
+            dtmmx_core::diffraction::propagate_stack_many_ref(&mut fs, pixelsize, wavelength, &lr, &refs, dz, &b, &p, true, betamax)
         }
-        Some(n) => dtmmx_core::reflection::reflect_sample_many(
-            &mut fs, pixelsize, wavelength, &layers, dz, &Epsilon::isotropic_complex(n), &b, &p, betamax,
+        Some(n) => dtmmx_core::reflection::reflect_sample_many_ref(
+            &mut fs, pixelsize, wavelength, &layers, &refs, dz, &Epsilon::isotropic_complex(n), &b, &p, betamax,
         ),
     });
     if !ok {
@@ -795,6 +692,157 @@ fn output_many<'py>(
         out.index_axis_mut(Axis(0), d).assign(&f);
     }
     Ok(out.into_pyarray(py))
+}
+
+/// Like `propagate_director`, but with the dielectric tensor given in every voxel:
+/// epsilon has shape (nz, ny, nx, 3, 3), in the order the light meets the layers. This
+/// allows samples made of several materials (e.g. a liquid crystal between solid pillars).
+/// forward: True for light travelling down (+z), False for light travelling up (−z); for
+/// upward light give the layers bottom first.
+#[pyfunction]
+/// reference: optional (nz, 3, 3) reference medium of every layer, in the same order as the
+/// layers (default: the layer means).
+#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, beta = 0.0, phi = 0.0, betamax = 0.9, forward = true, reference = None))]
+#[allow(clippy::too_many_arguments)]
+fn propagate_epsilon<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    epsilon: PyReadonlyArrayDyn<'py, C>,
+    dz: f64,
+    beta: f64,
+    phi: f64,
+    betamax: f64,
+    forward: bool,
+    reference: Option<PyReadonlyArray3<'py, C>>,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let layers = epsilon_layers_3d(&f, epsilon)?;
+    let refs = reference_layers(reference, layers.len())?
+        .unwrap_or_else(|| layers.iter().map(dtmmx_core::diffraction::mean_epsilon).collect());
+    let ok = py.detach(|| {
+        let lr: Vec<&Array2<Epsilon>> = layers.iter().collect();
+        dtmmx_core::diffraction::propagate_stack_ref(&mut f, pixelsize, wavelength, &lr, &refs, dz, beta, phi, forward, betamax)
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
+/// Like `reflect_director`, but with the dielectric tensor given in every voxel
+/// (nz, ny, nx, 3, 3), top layer first; the mirror is under the bottom layer.
+#[pyfunction]
+/// reference: optional (nz, 3, 3) reference medium of every layer, top first (default: the
+/// layer means).
+#[pyo3(signature = (field, pixelsize, wavelength, epsilon, dz, n_mirror, beta = 0.0, phi = 0.0, betamax = 0.9, reference = None))]
+#[allow(clippy::too_many_arguments)]
+fn reflect_epsilon<'py>(
+    py: Python<'py>,
+    field: PyReadonlyArray3<'py, C>,
+    pixelsize: f64,
+    wavelength: f64,
+    epsilon: PyReadonlyArrayDyn<'py, C>,
+    dz: f64,
+    n_mirror: C,
+    beta: f64,
+    phi: f64,
+    betamax: f64,
+    reference: Option<PyReadonlyArray3<'py, C>>,
+) -> PyResult<Bound<'py, PyArray3<C>>> {
+    let mut f = field.as_array().to_owned();
+    let layers = epsilon_layers_3d(&f, epsilon)?;
+    let refs = reference_layers(reference, layers.len())?
+        .unwrap_or_else(|| layers.iter().map(dtmmx_core::diffraction::mean_epsilon).collect());
+    let mirror = Epsilon::isotropic_complex(n_mirror);
+    let ok = py.detach(|| {
+        dtmmx_core::reflection::reflect_sample_ref(&mut f, pixelsize, wavelength, &layers, &refs, dz, &mirror, beta, phi, betamax)
+    });
+    if !ok {
+        return Err(PyValueError::new_err("a mode matrix could not be inverted"));
+    }
+    Ok(f.into_pyarray(py))
+}
+
+/// Relaxes a Q-tensor field (Landau–de Gennes, gradient flow).
+///
+/// q:      (nz, ny, nx, 5) float array of (Qxx, Qxy, Qxz, Qyy, Qyz); relaxed copy is returned
+/// fixed:  (nz, ny, nx) bool array: voxels that keep their value (anchoring, solids);
+///         the first and last layers must be fixed
+/// h:      grid spacings (hz, hy, hx); xi: elastic length, same unit
+/// a, b, c: bulk constants (dimensionless); steps: number of time steps
+/// frank:  (K11, K22, K33) in any unit (only ratios matter); None = one elastic constant
+/// q0:     chiral wavenumber 2π/pitch, 1/(unit of h) (0: nematic; sign = handedness)
+/// field:  (direction (3,), coupling c_E): dielectric coupling −c_E/2·u·Q·u (None: no field)
+/// anchor_q0, anchor_rate: weak anchoring, (nz, ny, nx, 5) preferred Q and (nz, ny, nx)
+///         pull rate (0 = none); a wall voxel must be fixed or have rate > 0
+/// Returns (q, change), change = largest change of any component in the last step.
+#[pyfunction]
+#[pyo3(signature = (q, fixed, h, xi, steps, a = -1.0, b = 1.0, c = 4.0, frank = None,
+                    anchor_q0 = None, anchor_rate = None, q0 = 0.0, field = None))]
+#[allow(clippy::too_many_arguments)]
+fn relax_q<'py>(
+    py: Python<'py>,
+    q: PyReadonlyArray4<'py, f64>,
+    fixed: PyRO3<'py, bool>,
+    h: (f64, f64, f64),
+    xi: f64,
+    steps: usize,
+    a: f64,
+    b: f64,
+    c: f64,
+    frank: Option<(f64, f64, f64)>,
+    anchor_q0: Option<PyReadonlyArray4<'py, f64>>,
+    anchor_rate: Option<PyRO3<'py, f64>>,
+    q0: f64,
+    field: Option<((f64, f64, f64), f64)>,
+) -> PyResult<(Bound<'py, numpy::PyArray4<f64>>, f64)> {
+    let mut q = q.as_array().to_owned();
+    let fixed = fixed.as_array().to_owned();
+    let (nz, ny, nx, five) = q.dim();
+    if five != 5 || fixed.dim() != (nz, ny, nx) {
+        return Err(PyValueError::new_err("need q (nz, ny, nx, 5) and fixed (nz, ny, nx)"));
+    }
+    let anchoring = match (anchor_q0, anchor_rate) {
+        (None, None) => None,
+        (Some(q0), Some(rate)) => {
+            let an = dtmmx_core::relax::Anchoring { q0: q0.as_array().to_owned(), rate: rate.as_array().to_owned() };
+            if an.q0.dim() != q.dim() || an.rate.dim() != (nz, ny, nx) {
+                return Err(PyValueError::new_err("anchor_q0 must be shaped like q, anchor_rate like fixed"));
+            }
+            if an.rate.iter().any(|r| !(*r >= 0.0)) {
+                return Err(PyValueError::new_err("anchor_rate must be >= 0"));
+            }
+            Some(an)
+        }
+        _ => return Err(PyValueError::new_err("give both anchor_q0 and anchor_rate, or neither")),
+    };
+    let held = |k: usize, i: usize, j: usize| {
+        fixed[[k, i, j]] || anchoring.as_ref().is_some_and(|an| an.rate[[k, i, j]] > 0.0)
+    };
+    if (0..ny).any(|i| (0..nx).any(|j| !held(0, i, j) || !held(nz - 1, i, j))) {
+        return Err(PyValueError::new_err("the first and last layers must be fixed or anchored"));
+    }
+    let mut p = dtmmx_core::relax::QParams::new(a, b, c, xi, [h.0, h.1, h.2]);
+    if let Some((k11, k22, k33)) = frank {
+        if k11 <= 0.0 || k22 <= 0.0 || k33 <= 0.0 {
+            return Err(PyValueError::new_err("the Frank constants must be positive"));
+        }
+        p = p.with_frank(k11, k22, k33);
+    }
+    p = p.with_chirality(q0);
+    if let Some(((ux, uy, uz), coupling)) = field {
+        if ux * ux + uy * uy + uz * uz == 0.0 {
+            return Err(PyValueError::new_err("the field direction must not be zero"));
+        }
+        p = p.with_field([ux, uy, uz], coupling);
+    }
+    let dt = anchoring.as_ref().map_or(p.max_dt(), |an| an.max_dt(&p));
+    let change = py.detach(|| {
+        dtmmx_core::relax::relax_anchored(&mut q, &fixed, anchoring.as_ref(), &p, dt, steps)
+    });
+    Ok((q.into_pyarray(py), change))
 }
 
 /// Nearest centre for every grid point (x[j], y[i]) and the displacement (dx, dy) from it,
@@ -903,6 +951,49 @@ fn relax_fixed_phase<'py>(
     Ok(d)
 }
 
+/// Free 2D Landau–de Gennes relaxation of Q = (u, v) by L-BFGS (see relax2d.rs).
+/// u, v: starting field (ny, nx); free: nodes that may move; lc: nodes where the bulk energy
+/// counts; wx, wy: edge weights (ξ/hx)², (ξ/hy)²; s0sq = s0²; (hu, hv): aligning field.
+/// Returns a dict: u, v (ny, nx), energy (grid units), iterations, converged.
+#[pyfunction]
+#[pyo3(signature = (u, v, free, lc, wx, wy, periodic, s0sq, hu = 0.0, hv = 0.0, max_iter = 4000, gtol = 1e-7, ftol = 2.220446049250313e-9))]
+#[allow(clippy::too_many_arguments)]
+fn relax_ldg_q<'py>(
+    py: Python<'py>,
+    u: PyReadonlyArray2<'py, f64>,
+    v: PyReadonlyArray2<'py, f64>,
+    free: PyReadonlyArray2<'py, bool>,
+    lc: PyReadonlyArray2<'py, bool>,
+    wx: f64,
+    wy: f64,
+    periodic: bool,
+    s0sq: f64,
+    hu: f64,
+    hv: f64,
+    max_iter: usize,
+    gtol: f64,
+    ftol: f64,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    use dtmmx_core::relax2d::{relax_ldg, Grid};
+    let (ny, nx) = u.as_array().dim();
+    for d in [v.as_array().dim(), free.as_array().dim(), lc.as_array().dim()] {
+        if d != (ny, nx) {
+            return Err(PyValueError::new_err("u, v, free and lc must have the same shape"));
+        }
+    }
+    let (u0, v0): (Vec<f64>, Vec<f64>) = (u.as_array().iter().copied().collect(), v.as_array().iter().copied().collect());
+    let (fr, l): (Vec<bool>, Vec<bool>) = (free.as_array().iter().copied().collect(), lc.as_array().iter().copied().collect());
+    let grid = Grid { ny, nx, wx, wy, periodic };
+    let r = py.detach(|| relax_ldg(&grid, &u0, &v0, &fr, &l, s0sq, hu, hv, max_iter, gtol, ftol));
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("u", Array2::from_shape_vec((ny, nx), r.u).unwrap().into_pyarray(py))?;
+    d.set_item("v", Array2::from_shape_vec((ny, nx), r.v).unwrap().into_pyarray(py))?;
+    d.set_item("energy", r.energy)?;
+    d.set_item("iterations", r.iterations)?;
+    d.set_item("converged", r.converged)?;
+    Ok(d)
+}
+
 /// Builds the XY model from Python arrays: pairs (M, 2) of pillar indices, n dipoles.
 fn xy_model(n: usize, pairs: &PyReadonlyArray2<'_, i64>, m: f64, a: f64, j: f64) -> PyResult<dtmmx_core::xy::XyModel> {
     let pa = pairs.as_array();
@@ -977,7 +1068,6 @@ fn xy_relax<'py>(
     Ok((th.into_pyarray(py), steps))
 }
 
-/// The Python module: everything registered here becomes `dtmmx.<name>`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stack_rt, m)?)?;
@@ -991,17 +1081,19 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reflect_director, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_epsilon, m)?)?;
     m.add_function(wrap_pyfunction!(reflect_epsilon, m)?)?;
-    m.add_function(wrap_pyfunction!(relax_q, m)?)?;
-    m.add_function(wrap_pyfunction!(interface, m)?)?;   
-    m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?; 
-    m.add_function(wrap_pyfunction!(shg_columns, m)?)?;  
+    m.add_function(wrap_pyfunction!(interface, m)?)?;
+    m.add_function(wrap_pyfunction!(stack_rt_general, m)?)?;
+    m.add_function(wrap_pyfunction!(shg_columns, m)?)?;
     m.add_function(wrap_pyfunction!(output_many, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_center, m)?)?;
     m.add_function(wrap_pyfunction!(ansatz_phase, m)?)?;
     m.add_function(wrap_pyfunction!(relax_fixed_phase, m)?)?;
+    m.add_function(wrap_pyfunction!(relax_ldg_q, m)?)?;
     m.add_function(wrap_pyfunction!(xy_energy_torque, m)?)?;
     m.add_function(wrap_pyfunction!(xy_relax, m)?)?;
+    m.add_function(wrap_pyfunction!(relax_q, m)?)?;
     m.add_class::<PyDispersion>()?;
     m.add_class::<PyMaterial>()?;
+    m.add_function(wrap_pyfunction!(eigenvalues, m)?)?;
     Ok(())
 }

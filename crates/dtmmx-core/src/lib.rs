@@ -7,6 +7,7 @@ pub mod eig;
 pub mod interface;
 pub mod jones;
 pub mod lattice;
+pub mod lbfgs;
 pub mod material;
 pub mod medium;
 pub mod modes;

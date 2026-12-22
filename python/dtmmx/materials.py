@@ -1,7 +1,7 @@
 """Materials: refractive-index models, isotropic materials and liquid crystals.
 
-Every refractive index in dtmmx is jus t a function n(wavelength in nm), os the objects
-here can be passed anywhere an index is expected (Sample(no=lc*n_o, mirror=si.n, ...)).
+Every refractive index in dtmmx is just a function n(wavelength in nm), so the objects
+here can be passed anywhere an index is expected (Sample(no=lc.n_o, mirror=si.n, ...)).
 
     RefractiveIndex     n(λ): constant, Cauchy, Sellmeier, table or any callable
     IsotropicMaterial   glass, water, a Si wafer, a metal, polymer pillars, ...
@@ -9,9 +9,11 @@ here can be passed anywhere an index is expected (Sample(no=lc*n_o, mirror=si.n,
     get_material(x)     preset name, file, number, dict, ... -> IsotropicMaterial
     get_lc(x)           preset name, file, dict, ... -> LCMaterial
 
-Wavelengths are in nm in the public API; inside the CAuchy and Sellmeier formulas they
+Wavelengths are in nm in the public API; inside the Cauchy and Sellmeier formulas they
 are in µm (the usual convention for published coefficients). A complex index n + ik
 with k > 0 absorbs. Preset values are approximate; load measured data for quantitative work.
+
+Ported from the `material` package (lcmaterials.py) of the IJS pillar-cell project.
 """
 
 import json
@@ -25,12 +27,13 @@ import numpy as np
 # 589 nm, K in pN). For dispersion use get_lc("5CB").
 FIVE_CB = dict(no=1.53, ne=1.71, frank=(6.4, 3.0, 10.0), delta_eps=13.0)
 
-# ----------------------------------------------------------------
-#   refractive index models
-# ----------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# refractive index models
+# ---------------------------------------------------------------------------
 
 class RefractiveIndex:
-    """Reffractive index n(λ), λ in nm.
+    """Refractive index n(λ), λ in nm.
 
     RefractiveIndex("constant", value=1.5)
     RefractiveIndex("cauchy", coefficients=[c0, c1, c2])       n = c0 + c1/λ² + c2/λ⁴ (λ in µm)
@@ -38,13 +41,13 @@ class RefractiveIndex:
     RefractiveIndex("table", wavelength_nm=[...], n=[...], k=[...])   linear interpolation
     RefractiveIndex("callable", func=f)                       any f(λ_nm)
     """
-    
+
     MODELS = ("constant", "cauchy", "sellmeier", "table", "callable")
 
     def __init__(self, model="constant", value=1.0, coefficients=None, B=None, C=None,
-        wavelength_nm=None, n=None, k=None, func: Optional[Callable] = None):
+                 wavelength_nm=None, n=None, k=None, func: Optional[Callable] = None):
         if model not in self.MODELS:
-            raise ValueError(f"unknown index model {model!r}, use one of {self.MODELS}.")
+            raise ValueError(f"unknown index model {model!r}, use one of {self.MODELS}")
         self.model = model
         self.value = complex(value)
         self.coefficients = None if coefficients is None else np.asarray(coefficients, float)
@@ -56,53 +59,51 @@ class RefractiveIndex:
             self.n_table = np.asarray(n, float)[order]
             self.k_table = np.zeros_like(self.n_table) if k is None else np.asarray(k, float)[order]
         self.func = func
-    
+
     def __call__(self, wavelength_nm):
         lam = np.asarray(wavelength_nm, dtype=float)
-        match self.model:
-            case "constant":
-                out = np.full(lam.shape, self.value)
-            case "cauchy":
-                l2 = (lam * 1e-3) ** 2
-                out = sum(c / l2 ** i for i, c in enumerate(self.coefficients)) + 0j
-            case "sellmeier":
-                l2 = (lam * 1e-3) ** 2
-                n2 = 1 + sum(b * l2 / (l2 - c) for b, c in zip(self.B, self.C))
-                out = np.sqrt(n2 + 0j)
-            case "table":
-                lo, hi = self.wavelength_nm[0], self.wavelength_nm[-1]
-                if np.any(lam < lo) or np.any(lam > hi):
-                    raise ValueError(f"wavelength {wavelength_nm} nm outside the table ({lo:g}-{hi:g} nm)")
-                out = np.interp(lam, self.wavelength_nm, self.n_table) \
-                    + 1j * np.interp(lam, self.wavelength_nm, self.k_table)
-            case _:
-                out = np.asarray(self.func(lam), dtype=complex)
+        if self.model == "constant":
+            out = np.full(lam.shape, self.value)
+        elif self.model == "cauchy":
+            l2 = (lam * 1e-3) ** 2
+            out = sum(c / l2 ** i for i, c in enumerate(self.coefficients)) + 0j
+        elif self.model == "sellmeier":
+            l2 = (lam * 1e-3) ** 2
+            n2 = 1 + sum(b * l2 / (l2 - c) for b, c in zip(self.B, self.C))
+            out = np.sqrt(n2 + 0j)
+        elif self.model == "table":
+            lo, hi = self.wavelength_nm[0], self.wavelength_nm[-1]
+            if np.any(lam < lo) or np.any(lam > hi):
+                raise ValueError(f"wavelength {wavelength_nm} nm outside the table ({lo:g}-{hi:g} nm)")
+            out = np.interp(lam, self.wavelength_nm, self.n_table) \
+                + 1j * np.interp(lam, self.wavelength_nm, self.k_table)
+        else:
+            out = np.asarray(self.func(lam), dtype=complex)
         out = np.asarray(out)
         if np.all(out.imag == 0):
             out = out.real
-        return out if out.ndim else out[()]   
+        return out if out.ndim else out[()]
 
     def is_absorbing(self, wavelength_nm=550.0) -> bool:
         return bool(np.any(np.imag(self(wavelength_nm)) > 0))
-    
-    def tabulate(self, wavelength_nm):
+
+    def tabulate(self, wavelength_nm) -> "RefractiveIndex":
         """The same index as a table (e.g. to save a callable)."""
         n = np.asarray(self(wavelength_nm), dtype=complex)
         return RefractiveIndex("table", wavelength_nm=wavelength_nm, n=n.real, k=n.imag)
-    
+
     def to_dict(self) -> dict:
-        match self.model:
-            case "constant":
-                v = self.value
-                return {"model": "constant", "value": v.real if v.imag == 0 else [v.real, v.imag]}
-            case "cauchy":
-                return {"model": "cauchy", "coefficients": self.coefficients.tolist()}
-            case "sellmeier":
-                return {"model": "sellmeier", "B": self.B.tolist(), "C": self.C.tolist()}
-            case "table":
-                return {"model": "table", "wavelength_nm": self.wavelength_nm.tolist(),
+        if self.model == "constant":
+            v = self.value
+            return {"model": "constant", "value": v.real if v.imag == 0 else [v.real, v.imag]}
+        if self.model == "cauchy":
+            return {"model": "cauchy", "coefficients": self.coefficients.tolist()}
+        if self.model == "sellmeier":
+            return {"model": "sellmeier", "B": self.B.tolist(), "C": self.C.tolist()}
+        if self.model == "table":
+            return {"model": "table", "wavelength_nm": self.wavelength_nm.tolist(),
                     "n": self.n_table.tolist(), "k": self.k_table.tolist()}
-            case _:ValueError("a callable index cannot be saved; tabulate it first")
+        raise ValueError("a callable index cannot be saved; tabulate it first")
 
     @classmethod
     def from_dict(cls, d: dict) -> "RefractiveIndex":
@@ -120,9 +121,9 @@ class RefractiveIndex:
             return f"RefractiveIndex(constant {self.value:g})"
         return f"RefractiveIndex({self.model})"
 
-    
+
 def as_index(x) -> RefractiveIndex:
-    """number -> constant, (c0, c1, c2, ...) -> Cauchy, dict -> from_dict, str -> table file,
+    """number -> constant, (c0, c1, ...) -> Cauchy, dict -> from_dict, str -> table file,
     callable -> callable."""
     if isinstance(x, RefractiveIndex):
         return x
@@ -139,8 +140,9 @@ def as_index(x) -> RefractiveIndex:
         return RefractiveIndex("callable", func=x)
     raise TypeError(f"cannot interpret {x!r} as a refractive index")
 
+
 def read_table(path):
-    """A numerical table, wavelength first (µm if all values < 50, else nm).
+    """A numeric table, wavelength first (µm if all values < 50, else nm).
     Returns (wavelength_nm, [other columns]). Header and comment lines are skipped."""
     rows = []
     with open(path) as f:
@@ -153,11 +155,12 @@ def read_table(path):
             except ValueError:
                 continue
     if not rows:
-        raise ValueError(f"no numeric data in {path}.")
+        raise ValueError(f"no numeric data in {path}")
     width = min(len(r) for r in rows)
     a = np.array([r[:width] for r in rows])
-    wl = a[:, 0]*1e3 if a[:, 0].max() < 50 else a[:, 0]
+    wl = a[:, 0] * 1e3 if a[:, 0].max() < 50 else a[:, 0]
     return wl, [a[:, i] for i in range(1, width)]
+
 
 def uniaxial_eigenvalues(order, eps_o, eps_e):
     """Eigenvalues (..., 3) of ε for scalar order S: S = 1 gives (εo, εo, εe), S = 0 the
@@ -169,9 +172,10 @@ def uniaxial_eigenvalues(order, eps_o, eps_e):
     e3 = mean + 2.0 * order * delta / 3.0
     return np.stack(np.broadcast_arrays(e1, e1, e3), axis=-1)
 
-# ----------------------------------------------------------------
-#   materials
-# ----------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# materials
+# ---------------------------------------------------------------------------
 
 @dataclass
 class IsotropicMaterial:
@@ -188,6 +192,11 @@ class IsotropicMaterial:
 
     def eps(self, wavelength_nm=550.0):
         return self.n(wavelength_nm) ** 2
+
+    def epsv(self, wavelength_nm=550.0):
+        """The three (equal) eigenvalues of the dielectric tensor."""
+        e = self.eps(wavelength_nm)
+        return np.array([e, e, e])
 
     def is_absorbing(self, wavelength_nm=550.0) -> bool:
         return self.index.is_absorbing(wavelength_nm)
@@ -308,6 +317,7 @@ class LCMaterial:
         kw.update(params)
         kw.setdefault("name", getattr(obj, "name", "LC"))
         return cls(no=obj.no, ne=obj.ne, **kw)
+
 
 # ---------------------------------------------------------------------------
 # presets and lookup

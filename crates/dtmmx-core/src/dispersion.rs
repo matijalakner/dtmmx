@@ -1,20 +1,23 @@
-use crate::{Epsilon, C};
+//! Wavelength-dependent refractive indices (dispersion models) and materials.
+
 use crate::smatrix::stack_rt;
 use crate::stack::{Layer, Mat2};
-
+use crate::{Epsilon, C};
 use std::sync::Arc;
 
+/// Anything that gives a complex refractive index at a vacuum wavelength (in nm).
 pub trait Dispersion: Send + Sync {
     fn index(&self, wavelength: f64) -> C;
 }
 
-/// Helper
-fn is_finite(m: &Mat2) -> bool {
-    m.iter().flatten().all(|x| x.is_finite())
-}
-
 /// Wavelength-independent index.
 pub struct Constant(pub C);
+
+impl Dispersion for Constant {
+    fn index(&self, _wavelength: f64) -> C {
+        self.0
+    }
+}
 
 /// Cauchy formula n = a + b/λ² + c/λ⁴, with λ in µm.
 pub struct Cauchy {
@@ -23,37 +26,31 @@ pub struct Cauchy {
     pub c: f64,
 }
 
+impl Dispersion for Cauchy {
+    fn index(&self, wavelength: f64) -> C {
+        let l2 = (wavelength * 1e-3).powi(2); // nm → µm, squared
+        C::new(self.a + self.b / l2 + self.c / (l2 * l2), 0.0)
+    }
+}
+
 /// Sellmeier formula n² = 1 + Σ Bᵢ λ² / (λ² − Cᵢ), with λ in µm and Cᵢ in µm².
 pub struct Sellmeier {
     pub b: Vec<f64>,
     pub c: Vec<f64>,
 }
 
+impl Dispersion for Sellmeier {
+    fn index(&self, wavelength: f64) -> C {
+        let l2 = (wavelength * 1e-3).powi(2);
+        let n2: f64 = 1.0 + self.b.iter().zip(&self.c).map(|(b, c)| b * l2 / (l2 - c)).sum::<f64>();
+        C::new(n2.sqrt(), 0.0)
+    }
+}
+
 /// Measured data, linearly interpolated. Outside the data range the index is NaN.
 pub struct Tabulated {
     wavelengths: Vec<f64>,
     values: Vec<C>,
-}
-
-impl Dispersion for Constant {
-    fn index(&self, _wavelength: f64) -> C {
-        self.0
-    }
-}
-
-impl Dispersion for Cauchy {
-    fn index(&self, wavelength: f64) -> C {
-        let lm2 = (wavelength * 1e-3).powi(2);   // λ² in µm²  (input is in nm)
-        C::new(self.a + self.b / lm2 + self.c / (lm2 * lm2), 0.0)
-    }
-}
-
-impl Dispersion for Sellmeier {
-    fn index(&self, wavelength: f64) -> C {
-        let l2 = (wavelength * 1e-3).powi(2);
-        let n2: f64 = 1.0 + self.b.iter().zip(&self.c).map(|(b, c)| b*l2/(l2 - c)).sum::<f64>();
-        C::new(n2.sqrt(), 0.0)
-    }
 }
 
 impl Tabulated {
@@ -78,6 +75,7 @@ impl Dispersion for Tabulated {
         if wavelength < wl[0] || wavelength > wl[wl.len() - 1] {
             return C::new(f64::NAN, f64::NAN);
         }
+        // first index with wl[i] >= wavelength
         let i = wl.partition_point(|&x| x < wavelength).max(1);
         let t = (wavelength - wl[i - 1]) / (wl[i] - wl[i - 1]);
         self.values[i - 1] * (1.0 - t) + self.values[i] * t
@@ -95,12 +93,12 @@ impl Material {
         Material { n: [n.clone(), n.clone(), n] }
     }
 
-    /// Uniaxial: ordinary index for x or y, extraordinary for z (the optic axis before rotation).
+    /// Uniaxial: ordinary index for x and y, extraordinary for z (the optic axis before rotation).
     pub fn uniaxial(no: Arc<dyn Dispersion>, ne: Arc<dyn Dispersion>) -> Self {
         Material { n: [no.clone(), no, ne] }
     }
 
-    /// Dielectric tensor at a wavelength rotated by Euler angles.
+    /// Dielectric tensor at a wavelength, rotated by Euler angles.
     pub fn epsilon(&self, wavelength: f64, psi: f64, theta: f64, phi: f64) -> Epsilon {
         let e = [
             self.n[0].index(wavelength).powi(2),
@@ -111,6 +109,11 @@ impl Material {
     }
 }
 
+fn is_finite(m: &Mat2) -> bool {
+    m.iter().flatten().all(|x| x.is_finite())
+}
+
+/// A layer made of a dispersive material: material, orientation (psi, theta, phi), thickness.
 #[derive(Clone)]
 pub struct DLayer {
     pub material: Material,
@@ -118,6 +121,9 @@ pub struct DLayer {
     pub thickness: f64,
 }
 
+/// R and T for many wavelengths with dispersive materials, in parallel.
+/// The covers are isotropic materials (only `n[0]` is used); the input cover must be
+/// transparent. `beta` is kept fixed for all wavelengths.
 pub fn stack_rt_dispersive(
     cover_in: &Material,
     layers: &[DLayer],
@@ -130,10 +136,8 @@ pub fn stack_rt_dispersive(
     wavelengths
         .par_iter()
         .map(|&w| {
-            // covers at this wavelength
             let cin = Epsilon::isotropic_complex(cover_in.n[0].index(w));
             let cout = Epsilon::isotropic_complex(cover_out.n[0].index(w));
-            // every layer's tensor at this wavelength
             let ls: Vec<Layer> = layers
                 .iter()
                 .map(|l| {
@@ -148,68 +152,19 @@ pub fn stack_rt_dispersive(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cauchy_formula() {
-        let m = Cauchy { a: 1.5, b: 0.01, c: 0.0 };
-        assert!((m.index(500.0).re - (1.5 + 0.01 / 0.25)).abs() < 1e-14);
-    }
-
-    #[test]
-    fn sellmeier_bk7_at_sodium_d_line() {
-        // Schott N-BK7 datasheet coefficients: n_d = 1.5168 at 587.56 nm
-        let bk7 = Sellmeier {
-            b: vec![1.03961212, 0.231792344, 1.01046945],
-            c: vec![0.00600069867, 0.0200179144, 103.560653],
-        };
-        assert!((bk7.index(587.56).re - 1.5168).abs() < 1e-4);
-    }
-
-    #[test]
-    fn tabulated_interpolates_and_refuses_bad_data() {
-        let t = Tabulated::new(
-            vec![400.0, 500.0, 600.0],
-            vec![C::new(0.1, 2.0), C::new(0.2, 3.0), C::new(0.4, 4.0)],
-        ).unwrap();
-        assert!((t.index(450.0) - C::new(0.15, 2.5)).norm() < 1e-14); // halfway
-        assert!((t.index(400.0) - C::new(0.1, 2.0)).norm() < 1e-14);  // first point
-        assert!((t.index(600.0) - C::new(0.4, 4.0)).norm() < 1e-14);  // last point
-        assert!(t.index(700.0).re.is_nan());                            // outside → NaN
-        assert!(Tabulated::new(vec![500.0, 400.0], vec![C::new(1.0, 0.0); 2]).is_err()); // unsorted
-        assert!(Tabulated::new(vec![400.0, 500.0], vec![C::new(1.0, 0.0)]).is_err());    // lengths differ
-    }
-
-    #[test]
-    fn constant_isotropic_material_matches_epsilon_isotropic() {
-        let m = Material::isotropic(Arc::new(Constant(C::new(1.5, 0.0))));
-        let a = m.epsilon(550.0, 0.3, 0.2, 0.1);
-        let b = Epsilon::isotropic(1.5);
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!((a.t[i][j] - b.t[i][j]).norm() < 1e-14);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod stack_tests {
     use super::*;
     use crate::smatrix::stack_rt_many;
 
     #[test]
     fn constant_materials_match_non_dispersive_solver() {
-        // with Constant models, the dispersive solver must equal the Lesson 10 solver
         let lc = Material::uniaxial(Arc::new(Constant(C::new(1.5, 0.0))), Arc::new(Constant(C::new(1.7, 0.0))));
         let glass = Material::isotropic(Arc::new(Constant(C::new(1.5, 0.0))));
         let silver = Material::isotropic(Arc::new(Constant(C::new(0.055, 3.32))));
         let layers = [DLayer { material: lc, angles: (0.0, 1.2, 0.4), thickness: 3000.0 }];
         let wl = [450.0, 550.0, 650.0];
         let a = stack_rt_dispersive(&glass, &layers, &silver, &wl, 0.3, 0.1);
-        let eps_lc = Epsilon::from_principal(
-            [C::new(2.25, 0.0), C::new(2.25, 0.0), C::new(2.89, 0.0)], 0.0, 1.2, 0.4);
+        let eps_lc = Epsilon::from_principal([C::new(2.25, 0.0), C::new(2.25, 0.0), C::new(2.89, 0.0)], 0.0, 1.2, 0.4);
         let b = stack_rt_many(
             &Epsilon::isotropic(1.5),
             &[Layer { eps: eps_lc, thickness: 3000.0 }],
@@ -231,9 +186,7 @@ mod stack_tests {
         let air = Material::isotropic(Arc::new(Constant(C::new(1.0, 0.0))));
         let cauchy = Cauchy { a: 1.5, b: 0.01, c: 0.0 };
         let wl = [400.0, 500.0, 700.0];
-        let expected: Vec<f64> = wl.iter()
-            .map(|&w| { let n = cauchy.index(w).re; ((n - 1.0) / (n + 1.0)).powi(2) })
-            .collect();
+        let expected: Vec<f64> = wl.iter().map(|&w| { let n = cauchy.index(w).re; ((n - 1.0) / (n + 1.0)).powi(2) }).collect();
         let glass = Material::isotropic(Arc::new(cauchy));
         let res = stack_rt_dispersive(&air, &[], &glass, &wl, 0.0, 0.0);
         for k in 0..3 {
@@ -250,6 +203,50 @@ mod stack_tests {
         let metal = Material::isotropic(Arc::new(t));
         let res = stack_rt_dispersive(&air, &[], &metal, &[550.0, 800.0], 0.0, 0.0);
         assert!(res[0].is_some());
-        assert!(res[1].is_none()); // 800 nm is outside the data
+        assert!(res[1].is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cauchy_formula() {
+        let m = Cauchy { a: 1.5, b: 0.01, c: 0.0 };
+        assert!((m.index(500.0).re - (1.5 + 0.01 / 0.25)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn sellmeier_bk7_at_sodium_d_line() {
+        // Schott N-BK7: n_d = 1.5168 at 587.56 nm
+        let bk7 = Sellmeier {
+            b: vec![1.03961212, 0.231792344, 1.01046945],
+            c: vec![0.00600069867, 0.0200179144, 103.560653],
+        };
+        assert!((bk7.index(587.56).re - 1.5168).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tabulated_interpolates_and_refuses_bad_data() {
+        let t = Tabulated::new(vec![400.0, 500.0, 600.0], vec![C::new(0.1, 2.0), C::new(0.2, 3.0), C::new(0.4, 4.0)]).unwrap();
+        assert!((t.index(450.0) - C::new(0.15, 2.5)).norm() < 1e-14);
+        assert!((t.index(600.0) - C::new(0.4, 4.0)).norm() < 1e-14);
+        assert!((t.index(400.0) - C::new(0.1, 2.0)).norm() < 1e-14);
+        assert!(t.index(700.0).re.is_nan());
+        assert!(Tabulated::new(vec![500.0, 400.0], vec![C::new(1.0, 0.0); 2]).is_err());
+        assert!(Tabulated::new(vec![400.0, 500.0], vec![C::new(1.0, 0.0)]).is_err());
+    }
+
+    #[test]
+    fn constant_isotropic_material_matches_epsilon_isotropic() {
+        let m = Material::isotropic(Arc::new(Constant(C::new(1.5, 0.0))));
+        let a = m.epsilon(550.0, 0.3, 0.2, 0.1);
+        let b = Epsilon::isotropic(1.5);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((a.t[i][j] - b.t[i][j]).norm() < 1e-14);
+            }
+        }
     }
 }

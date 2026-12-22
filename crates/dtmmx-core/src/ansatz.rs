@@ -1,10 +1,12 @@
-//! The analytic multi-defect Ansatz of Čopar & Kos (Sofl Matter 20, 6894 (2024)) for the
-//! in-plane director around an array  of pilars:
-//!```text
+//! The analytic multi-defect Ansatz of Čopar & Kos (Soft Matter 20, 6894 (2024)) for the
+//! in-plane director around an array of pillars:
+//!
+//! ```text
 //! φ(z) = φ0 + Σ_j k_j arg(z − z_j) + Σ_i μ_i ln(|z − c_i| / R)
-//!```
-//! Sources (pillars +1, defects -1, image charges) are grouped into clusters, one per pillar.
-//! A neutral cluster (total winding 0) only contributes a slowly decaying (1/r) phase; it os
+//! ```
+//!
+//! Sources (pillars +1, defects −1, image charges) are grouped into clusters, one per pillar.
+//! A neutral cluster (total winding 0) only contributes a slowly decaying (1/r) phase; it is
 //! summed exactly within `r1` of its pillar and switched off smoothly between `r1` and `r2`
 //! (otherwise a finite lattice adds an artificial uniform phase gradient). Charged clusters
 //! (vacancies, double occupancy) are summed everywhere.
@@ -21,7 +23,7 @@ pub fn wrap(a: f64) -> f64 {
 /// One pillar with its defects and image charges.
 pub struct Cluster {
     pub center: C,
-    pub sources: Vec<(C, f64)>,
+    pub sources: Vec<(C, f64)>, // (position, winding number)
     pub neutral: bool,
 }
 
@@ -32,14 +34,14 @@ impl Cluster {
     }
 }
 
-/// sMOOTH SWITCH-OFF OF A NEUTRAL CLUSTER: 1 FOR R <= R1, 0 FOR R >= R2, COSINE IN BETWEEN.
+/// Smooth switch-off of a neutral cluster: 1 for r ≤ r1, 0 for r ≥ r2, cosine in between.
 pub fn taper(r: f64, r1: f64, r2: f64) -> f64 {
     let t = ((r2 - r) / (r2 - r1)).clamp(0.0, 1.0);
     0.5 - 0.5 * (PI * t).cos()
 }
 
 /// Phase of the Ansatz at one point.
-pub fn phase_at(z: C, clusters: &[Cluster], phi0: f64, r1: f64, r2: f64, mu:Option<(&[f64], f64)>) -> f64 {
+pub fn phase_at(z: C, clusters: &[Cluster], phi0: f64, r1: f64, r2: f64, mu: Option<(&[f64], f64)>) -> f64 {
     let mut phi = phi0;
     for c in clusters {
         let r = (z - c.center).norm();
@@ -58,7 +60,7 @@ pub fn phase_at(z: C, clusters: &[Cluster], phi0: f64, r1: f64, r2: f64, mu:Opti
     if let Some((mu, radius)) = mu {
         for (c, &m) in clusters.iter().zip(mu) {
             if m != 0.0 {
-                phi += m* ((z - c.center).norm().max(1e-9) / radius).ln();
+                phi += m * ((z - c.center).norm().max(1e-9) / radius).ln();
             }
         }
     }
@@ -66,7 +68,7 @@ pub fn phase_at(z: C, clusters: &[Cluster], phi0: f64, r1: f64, r2: f64, mu:Opti
 }
 
 /// The Ansatz at many points, in parallel. `mu`: optional spiral charge per cluster and the
-/// pillar radius R of logarithm.
+/// pillar radius R of the logarithm.
 pub fn phase(points: &[C], clusters: &[Cluster], phi0: f64, r1: f64, r2: f64, mu: Option<(&[f64], f64)>) -> Vec<f64> {
     points.par_iter().map(|&z| phase_at(z, clusters, phi0, r1, r2, mu)).collect()
 }

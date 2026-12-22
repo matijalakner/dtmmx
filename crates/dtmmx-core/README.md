@@ -82,11 +82,16 @@ A thick sample is a stack of such layers: `diffraction::propagate_stack`, or
 | `color` | CIE 1931 colour matching, D65, `spectrum_to_xyz`, `xyz_to_srgb` |
 | `director` | director or Q tensor → `Epsilon`; `director_layers` for 1D profiles |
 | `jones` | 2×2 extended Jones method (forward waves only) |
-| `diffraction` | FFTs, free propagation (`propagate_scalar`, `propagate_vector`), split-step propagation through inhomogeneous layers (`propagate_inhomogeneous`, `propagate_stack`, `propagate_stack_many`) |
+| `diffraction` | FFTs, free propagation (`propagate_scalar`, `propagate_vector`), split-step propagation through inhomogeneous layers (`propagate_inhomogeneous`, `propagate_stack`, `propagate_stack_many`, and `_ref` versions with a chosen reference medium per layer) |
 | `interface` | Fresnel interfaces between media for 2D fields: `interface_jones`, `apply_interface` |
-| `reflection` | mirror under a sample: `mirror_jones`, `reflect_at_mirror`, `reflect_sample`(`_many`) |
+| `reflection` | mirror under a sample: `mirror_jones`, `reflect_at_mirror`, `reflect_sample`(`_many`)(`_ref`) |
 | `relax` | Landau–de Gennes Q-tensor relaxation: `QParams` (three elastic constants, chirality, electric field), `Anchoring` (weak anchoring), `relax`, `relax_anchored` |
 | `shg` | second-harmonic generation in layered media: `ShgLayer`, `shg_1d`, `chi_uniaxial` |
+| `lattice` | `minimum_image`, `nearest_center`: the nearest pillar of every grid point (periodic or not) |
+| `ansatz` | Čopar–Kos multi-defect Ansatz: `Cluster`, `taper`, `phase` (parallel over the grid), `wrap` |
+| `relax2d` | 2D director around pillars: `Grid`, `solve_cg` (preconditioned conjugate gradients), `relax_fixed` (fixed topology), `ldg_energy`, `relax_ldg` (free Landau–de Gennes) |
+| `lbfgs` | `minimize`: limited-memory BFGS with backtracking line search |
+| `xy` | elastic-dipole model `XyModel` (`energy_torque`, `relax`) and a small RNG (`Rng`: xorshift64*, Box–Muller) |
 
 ## Conventions
 
@@ -135,6 +140,9 @@ The tests check the core against closed-form results, among them:
   length
 - Boyd's sinc² phase-matching curve for SHG, and the independence of the SHG result from
   how the layers are split
+- the split-step with any reference medium in a uniform layer; CG on a Poisson problem;
+  L-BFGS on Rosenbrock; finite-difference checks of the Landau–de Gennes and XY gradients;
+  a random walk with the right diffusion constant
 
 Use `--release`: some relaxation tests take tens of seconds in debug builds.
 
@@ -143,4 +151,3 @@ Use `--release`: some relaxation tests take tens of seconds in debug builds.
 - D. W. Berreman, J. Opt. Soc. Am. 62, 502 (1972): the 4×4 method
 - R. W. Boyd, Nonlinear Optics (Academic Press): SHG conventions
 - dtmm: https://github.com/IJSComplexMatter/dtmm
-- dtmm2: https://github.com/Andrej5elin/dtmm2

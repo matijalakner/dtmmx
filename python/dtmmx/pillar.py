@@ -15,7 +15,7 @@ Lengths in nm. The light enters from the top.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -39,15 +39,22 @@ class PillarCell(Imaging):
     mirror:         index of the wafer/mirror half-space under the cell
                     (None: no mirror; the light is transmitted)
     top:            "homeotropic" or "planar" anchoring at the top surface
+    n_in, n_out, npass: covers and multiple passes (see `Imaging`); with a mirror,
+                    n_in = 1.5 and npass > 1 add the glass/LC/silver cavity
     planar_angle:   in-plane direction of planar anchoring (radians to x)
     director:       optional function director(x, y, z, cell) -> (..., 3), or an array
                     (nz, ny, nx, 3); if None, `default_director` is used
+    frank:          elastic constants (K11, K22, K33) in pN for `relax`
+                    (None: one elastic constant)
+    anchoring_strength: Rapini–Papoulias W of the top surface and the wafer in J/m²
+                    (None: strong anchoring); needs `frank`. Pillars stay strong.
+    helix_pitch:    cholesteric pitch in nm (None: nematic). Positive: the twist grows
+                    downwards (+z) in the right-handed (x, y, z) frame of the cell.
     electric_field: (Ex, Ey, Ez) in V/µm, uniform (the field of the electrodes, not
                     corrected for the LC's own dielectric response); needs `frank` and
     delta_eps:      the dielectric anisotropy ε∥ − ε⊥ (5CB ≈ +13)
-    helix_pitch:    cholesteric pitch in nm (None: nematic). Positive: the twist grows
-                    downwards (+z) in the right-handed (x, y, z) frame of the cell.
     """
+
     pitch: float
     pillar_radius: float
     pillar_height: float
@@ -67,11 +74,11 @@ class PillarCell(Imaging):
     n_in: Optional[Index] = None
     n_out: Optional[Index] = None
     npass: int = 1
-    frank: Optional[tuple] = None      # (K11, K22, K33) in pN; None = one elastic constant
-    anchoring_strength: Optional[float] = None   # W of top and wafer in J/m²; None = strong
-    electric_field: Optional[tuple] = None
-    delta_eps: float = 0.0 
+    frank: Optional[tuple] = None
+    anchoring_strength: Optional[float] = None
     helix_pitch: Optional[float] = None
+    electric_field: Optional[tuple] = None
+    delta_eps: float = 0.0
     _grid: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
@@ -81,19 +88,18 @@ class PillarCell(Imaging):
             raise ValueError("need 0 < pillar_radius < pitch / 2 (pillars must not touch)")
         if not 0 <= self.pillar_height < self.lc_thickness:
             raise ValueError("need 0 <= pillar_height < lc_thickness")
-
-        # voxel centers; z = 0 at the top, increasing towards the wafer
+        # voxel centres; z = 0 at the top, increasing towards the wafer
         n = self.n_cells * self.pixels
         x = (np.arange(n) + 0.5) * self.pixelsize
         z = (np.arange(self.nz) + 0.5) * self.dz
         self._grid = dict(zip("zyx", np.meshgrid(z, x, x, indexing="ij")))
 
-    # ---- geometry ----------------------------------------------------------
+    # --- geometry -----------------------------------------------------------
 
     @property
     def pixelsize(self):
         return self.pitch / self.pixels
-    
+
     @property
     def dz(self):
         return self.lc_thickness / self.nz
@@ -114,13 +120,9 @@ class PillarCell(Imaging):
     def pillar_mask(self):
         """True where a voxel is inside a pillar, shape (nz, ny, nx)."""
         _, _, r = self._pillar_coords()
-        inside_circle = r < self.pillar_radius
-        z = self._grid["z"]
-        at_pillar_height = z > self.lc_thickness - self.pillar_height
+        return (r < self.pillar_radius) & (self._grid["z"] > self.lc_thickness - self.pillar_height)
 
-        return inside_circle & at_pillar_height
-    
-    # ---- director --------------------------------------------------------------------
+    # --- director -----------------------------------------------------------
 
     def default_director(self):
         """A simple *illustrative* director field, not a relaxed equilibrium:
@@ -129,8 +131,8 @@ class PillarCell(Imaging):
         pillar radius of a pillar, fading out above the pillar top.
         For quantitative work, pass a relaxed director field from an LC simulation."""
         dx, dy, r = self._pillar_coords()
-        z  = self._grid["z"]
-        n0 = np.zeros(z.shape + (3, ))
+        z = self._grid["z"]
+        n0 = np.zeros(z.shape + (3,))
         if self.top == "homeotropic":
             n0[..., 2] = 1.0
         else:
@@ -145,7 +147,7 @@ class PillarCell(Imaging):
         above = np.clip(top_of_pillar - z, 0, None)
         w = np.exp(-dist / self.pillar_radius) * np.exp(-above / self.pillar_radius)
         if self.pillar_height == 0:
-            w = np.zeros_like(w) # no pillars -> no distortion
+            w = np.zeros_like(w)  # no pillars, no distortion
         d = n0 * (1 - w[..., None]) + radial * w[..., None]
         return d / np.linalg.norm(d, axis=-1, keepdims=True)
 
@@ -160,8 +162,8 @@ class PillarCell(Imaging):
         if d.shape != (self.nz,) + self.shape + (3,):
             raise ValueError(f"director must have shape {(self.nz,) + self.shape + (3,)}, got {d.shape}")
         return d
-    
-        # --- relaxation ---------------------------------------------------------
+
+    # --- relaxation ---------------------------------------------------------
 
     def anchoring(self, wafer: str = "homeotropic"):
         """Fixed voxels and their directors: the top layer (top anchoring), the bottom
@@ -219,20 +221,39 @@ class PillarCell(Imaging):
         while done < steps and change > tol:
             n = min(chunk, steps - done)
             q, change = _core.relax_q(q, fixed, (hz, h, h), xi, n, a, b, c, self.frank,
-                            q0=self._q0(), field=self._field(s_eq, xi), **weak)
+                                      q0=self._q0(), field=self._field(s_eq, xi), **weak)
             done += n
         director, order = q_to_director(q)
         self.director = director
         return {"steps": done, "change": change, "S_eq": s_eq, "S_min": float(order.min())}
-    
+
     def extrapolation_length(self):
         """b = K/W in nm, with K the one-constant part 2S²L1 = (3K22 − K11 + K33)/3."""
         if self.frank is None:
             raise ValueError("weak anchoring needs the elastic constants in pN (frank=...), "
                              "because what matters is the extrapolation length b = K/W")
         k11, k22, k33 = self.frank
-        k_ref = (3 * k22 - k11 + k33) / 3                  # pN
-        return k_ref / self.anchoring_strength * 1e-3      # pN / (J/m²) = 1e-3 nm
+        k_ref = (3 * k22 - k11 + k33) / 3                       # pN
+        return k_ref / self.anchoring_strength * 1e-3           # pN / (J/m²) = 1e-3 nm
+
+    def _q0(self):
+        return 0.0 if self.helix_pitch is None else 2 * np.pi / self.helix_pitch
+
+    def _field(self, s_eq, xi):
+        """(direction, c_E) for the Rust relaxation: c_E = 2·S·ξ²·ε0·Δε·E² / K_ref, with K_ref
+        = 2S²L1 the energy scale of the model (see extrapolation_length)."""
+        if self.electric_field is None or self.delta_eps == 0.0:
+            return None
+        e = np.asarray(self.electric_field, dtype=float) * 1e6          # V/m
+        if not np.any(e):
+            return None
+        if self.frank is None:
+            raise ValueError("an electric field needs the elastic constants in pN (frank=...)")
+        k11, k22, k33 = self.frank
+        k_ref = (3 * k22 - k11 + k33) / 3 * 1e-12                        # N
+        eps0 = 8.8541878128e-12
+        coupling = 2 * s_eq * (xi * 1e-9) ** 2 * eps0 * self.delta_eps * (e @ e) / k_ref
+        return tuple(e / np.linalg.norm(e)), coupling
 
     def _weak_anchoring(self, fixed, d_fixed, s_eq, xi):
         """Unfixes the two plates (except pillar voxels) and pulls them towards their easy
@@ -248,32 +269,12 @@ class PillarCell(Imaging):
         easy[rate == 0] = (0.0, 0.0, 1.0)      # unused, but must not be a zero vector (NaN)
         q0 = np.ascontiguousarray(director_to_q(easy, s_eq))
         return {"anchor_q0": q0, "anchor_rate": rate}
-    
-    def _q0(self):
-        return 0.0 if self.helix_pitch is None else 2 * np.pi / self.helix_pitch
 
-    def _field(self, s_eq, xi):
-        """(direction, c_E) for the Rust relaxation: c_E = 2·S·ξ²·ε0·Δε·E² / K_ref, with K_ref
-        = 2S²L1 the energy scale of the model (see extrapolation_length)."""
-        if self.electric_field is None or self.delta_eps == 0.0:
-            return None
-        e = np.asarray(self.electric_field, dtype=float) * 1e6          # V/µm → V/m
-        if not np.any(e):
-            return None
-        if self.frank is None:
-            raise ValueError("an electric field needs the elastic constants in pN (frank=...)")
-        k11, k22, k33 = self.frank
-        k_ref = (3 * k22 - k11 + k33) / 3 * 1e-12                        # pN → N
-        eps0 = 8.8541878128e-12
-        coupling = 2 * s_eq * (xi * 1e-9) ** 2 * eps0 * self.delta_eps * (e @ e) / k_ref
-        return tuple(e / np.linalg.norm(e)), coupling
-        
     # --- optics -------------------------------------------------------------
 
     def epsilon(self, wavelength: float):
         """Dielectric tensor in every voxel at a wavelength, (nz, ny, nx, 3, 3)."""
-        no, ne = _at(self.no, wavelength), _at(self.ne, wavelength)
-        eps = director_to_epsilon(self.director_field(), no, ne)
-        n_pillar = _at(self.n_pillar, wavelength)
-        eps[self.pillar_mask()] = n_pillar**2 * np.eye(3) 
+        eps = director_to_epsilon(self.director_field(), _at(self.no, wavelength), _at(self.ne, wavelength))
+        eps[self.pillar_mask()] = _at(self.n_pillar, wavelength) ** 2 * np.eye(3)
         return np.ascontiguousarray(eps)
+

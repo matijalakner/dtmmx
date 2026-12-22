@@ -3,9 +3,9 @@
 //! The director angle is written as φ = φa + ψ, with φa the Ansatz (which carries all the
 //! defects) and ψ a smooth, single-valued correction. Minimising the one-constant energy
 //!
-//!```text
-//!    E(ψ) = c2/2 Σ_edges w (ψ_j − ψ_i + g_ij)² − h Σ_free cos 2(φa + ψ − α)
-//!```
+//! ```text
+//! E(ψ) = c2/2 Σ_edges w (ψ_j − ψ_i + g_ij)² − h Σ_free cos 2(φa + ψ − α)
+//! ```
 //!
 //! (g_ij = wrapped Ansatz difference along the grid edge i→j, w = (ξ/h)² of that direction,
 //! c2 = 4 s0², h = |H| s0) with ψ fixed on the pillars cannot create, move or remove a defect.
@@ -204,6 +204,99 @@ pub fn relax_fixed(
     FixedRelaxation { psi, newton_steps: done, cg_iterations: cg_total, gradient_energy: 0.5 * c2 * e }
 }
 
+/// Energy of the 2D Landau–de Gennes model in grid units, and its gradient:
+///
+/// ```text
+/// F = Σ_lc (s⁴ − 2 s0² s² − Hu u − Hv v) + ½ Σ_edges w [(u_b − u_a)² + (v_b − v_a)²]
+/// ```
+///
+/// with Q = (u, v) = s (cos 2φ, sin 2φ), s² = u² + v². The bulk term only counts on the LC
+/// nodes (`lc`), the gradient term on every edge (the pillar nodes hold the wall anchoring).
+#[allow(clippy::too_many_arguments)]
+pub fn ldg_energy(
+    grid: &Grid,
+    u: &[f64],
+    v: &[f64],
+    lc: &[bool],
+    s0sq: f64,
+    hu: f64,
+    hv: f64,
+    gu: &mut [f64],
+    gv: &mut [f64],
+) -> f64 {
+    let n = grid.len();
+    grid.laplacian(u, gu);
+    grid.laplacian(v, gv);
+    let mut e = 0.0;
+    grid.for_each_edge(|a, b, w| {
+        e += 0.5 * w * ((u[b] - u[a]).powi(2) + (v[b] - v[a]).powi(2));
+    });
+    for k in 0..n {
+        let s2 = u[k] * u[k] + v[k] * v[k];
+        if lc[k] {
+            e += s2 * s2 - 2.0 * s0sq * s2 - hu * u[k] - hv * v[k];
+        }
+        gu[k] += 4.0 * (s2 - s0sq) * u[k] - hu;
+        gv[k] += 4.0 * (s2 - s0sq) * v[k] - hv;
+    }
+    e
+}
+
+/// Result of `relax_ldg`.
+pub struct LdgRelaxation {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub energy: f64,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// Free 2D Landau–de Gennes relaxation of Q = (u, v) by L-BFGS: the `free` nodes move,
+/// all others keep their starting values (pillars with the wall anchoring, pinned cores).
+/// Stops at max |gradient| < gtol or a relative energy change < ftol (see lbfgs::minimize).
+#[allow(clippy::too_many_arguments)]
+pub fn relax_ldg(
+    grid: &Grid,
+    u0: &[f64],
+    v0: &[f64],
+    free: &[bool],
+    lc: &[bool],
+    s0sq: f64,
+    hu: f64,
+    hv: f64,
+    max_iter: usize,
+    gtol: f64,
+    ftol: f64,
+) -> LdgRelaxation {
+    let n = grid.len();
+    let idx: Vec<usize> = (0..n).filter(|&k| free[k]).collect();
+    let nf = idx.len();
+    let (mut u, mut v) = (u0.to_vec(), v0.to_vec());
+    let (mut gu, mut gv) = (vec![0.0; n], vec![0.0; n]);
+    let mut x0 = Vec::with_capacity(2 * nf);
+    x0.extend(idx.iter().map(|&k| u[k]));
+    x0.extend(idx.iter().map(|&k| v[k]));
+    // EXERCISE C: the function L-BFGS minimises. It gets the free values x = [u_free, v_free],
+    // writes them into u and v, evaluates ldg_energy and returns (energy, [gu_free, gv_free]).
+    let f = |x: &[f64]| -> (f64, Vec<f64>) {
+        for (j, &k) in idx.iter().enumerate() {
+            u[k] = x[j];
+            v[k] = x[nf + j];
+        }
+        let e = ldg_energy(grid, &u, &v, lc, s0sq, hu, hv, &mut gu, &mut gv);
+        let mut g = Vec::with_capacity(2 * nf);
+        g.extend(idx.iter().map(|&k| gu[k]));
+        g.extend(idx.iter().map(|&k| gv[k]));
+        (e, g)
+    };
+    let r = crate::lbfgs::minimize(f, x0, 20, max_iter, gtol, ftol);
+    for (j, &k) in idx.iter().enumerate() {
+        u[k] = r.x[j];
+        v[k] = r.x[nf + j];
+    }
+    LdgRelaxation { u, v, energy: r.value, iterations: r.iterations, converged: r.converged }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +343,42 @@ mod tests {
         let r = relax_fixed(&grid, &vec![0.0; n], &fixed, &psi0, 1.0, 0.5, 0.4, 40, 1e-12);
         assert!(r.psi.iter().all(|p| (p - 0.4).abs() < 1e-9));
         assert!(r.newton_steps > 1 && r.newton_steps < 40);
+    }
+
+    #[test]
+    fn ldg_gradient_matches_finite_differences() {
+        let grid = Grid { ny: 3, nx: 4, wx: 1.3, wy: 0.7, periodic: true };
+        let n = grid.len();
+        let u: Vec<f64> = (0..n).map(|k| 0.3 * (k as f64).sin()).collect();
+        let v: Vec<f64> = (0..n).map(|k| 0.4 * (1.7 * k as f64).cos()).collect();
+        let lc: Vec<bool> = (0..n).map(|k| k != 5).collect();
+        let (mut gu, mut gv) = (vec![0.0; n], vec![0.0; n]);
+        ldg_energy(&grid, &u, &v, &lc, 0.56, 0.01, -0.02, &mut gu, &mut gv);
+        let e = |u: &[f64], v: &[f64]| {
+            let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
+            ldg_energy(&grid, u, v, &lc, 0.56, 0.01, -0.02, &mut a, &mut b)
+        };
+        for k in [0, 3, 7, 11] {
+            let (mut up, mut um) = (u.clone(), u.clone());
+            up[k] += 1e-6;
+            um[k] -= 1e-6;
+            let fd = (e(&up, &v) - e(&um, &v)) / 2e-6;
+            assert!((fd - gu[k]).abs() < 1e-7, "u[{k}]: {fd} vs {}", gu[k]);
+        }
+    }
+
+    #[test]
+    fn ldg_relaxes_a_uniform_field_to_s0() {
+        // no walls, periodic: any start relaxes to |Q| = s0 along the field axis
+        let grid = Grid { ny: 8, nx: 8, wx: 1.0, wy: 1.0, periodic: true };
+        let n = grid.len();
+        let u0: Vec<f64> = (0..n).map(|k| 0.2 + 0.05 * (k as f64).sin()).collect();
+        let v0 = vec![0.1; n];
+        let all = vec![true; n];
+        let r = relax_ldg(&grid, &u0, &v0, &all, &all, 0.5625, 0.01, 0.0, 2000, 1e-10, 0.0);
+        assert!(r.converged);
+        // with the field along u the minimum is v = 0, 4 u (u² − s0²) = h
+        let u = r.u[0];
+        assert!((4.0 * u * (u * u - 0.5625) - 0.01).abs() < 1e-8 && r.v.iter().all(|v| v.abs() < 1e-8));
     }
 }

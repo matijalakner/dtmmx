@@ -1,4 +1,4 @@
-"""Electric field (Fréedericksz transition) in physical units."""
+"""Electric field (Fréedericksz) and chirality (cholesteric pitch) in physical units."""
 import numpy as np
 import pytest
 
@@ -50,6 +50,7 @@ def test_field_needs_elastic_constants():
     cell = planar_cell(electric_field=(0.0, 0.0, 1.0), frank=None)
     with pytest.raises(ValueError, match="pN"):
         cell.relax(wafer="planar", steps=10)
+
 
 def test_cholesteric_cell_of_half_a_pitch_twists_by_pi():
     nz = 21

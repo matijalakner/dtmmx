@@ -1,10 +1,10 @@
-//! Geometry helpers for arrays of pillars (or any other disks) od a 2D grid.
+//! Geometry helpers for arrays of pillars (or any other disks) on a 2D grid.
 
 use ndarray::Array2;
 use rayon::prelude::*;
 
-/// Displacement `d` reduces to the nearest periodic image, `period` = box length
-/// (no charge if `period` is 0 or negative: a non-periodic direction).
+/// Displacement `d` reduced to the nearest periodic image, `period` = box length
+/// (no change if `period` is 0 or negative: a non-periodic direction).
 pub fn minimum_image(d: f64, period: f64) -> f64 {
     if period > 0.0 {
         d - period * (d / period).round()
@@ -14,7 +14,7 @@ pub fn minimum_image(d: f64, period: f64) -> f64 {
 }
 
 /// For every grid point (x[j], y[i]): the index of the nearest centre and the displacement
-/// (dx, dy) from that centre to the point, with periodiic images if `period` = (Lx, Ly) is given.
+/// (dx, dy) from that centre to the point, with periodic images if `period` = (Lx, Ly) is given.
 /// Returns (index, dx, dy), each of shape (ny, nx). Brute force over the centres, rows in parallel.
 pub fn nearest_center(
     x: &[f64],
@@ -33,7 +33,7 @@ pub fn nearest_center(
                     for (k, c) in centers.iter().enumerate() {
                         let dx = minimum_image(xj - c[0], lx);
                         let dy = minimum_image(yi - c[1], ly);
-                        let r2 = dx*dx + dy*dy;
+                        let r2 = dx * dx + dy * dy;
                         if r2 < best.1 {
                             best = (k, r2, dx, dy);
                         }

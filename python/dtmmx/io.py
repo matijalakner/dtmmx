@@ -31,6 +31,7 @@ def to_dtmmx_order(data, order="zyxn", nvec="xyz"):
     data = np.transpose(data, [order.index(c) for c in "zyxn"])
     return np.ascontiguousarray(data[..., [nvec.index(c) for c in "xyz"]])
 
+
 def read_director(file, shape, dtype=float, sep="", endian=sys.byteorder, order="zyxn", nvec="xyz"):
     """Director field from a raw file. `shape` is (nz, ny, nx) of the sample; the file's
     axis layout is given by `order`, its component order by `nvec`."""
