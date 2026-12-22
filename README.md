@@ -16,7 +16,7 @@ This is work in progress. Interfaces may still change.
 You need a stable Rust toolchain ([rustup.rs](https://rustup.rs)) and Python 3.11 or newer.
 
 ```
-git clone <this repository>
+git clone https://github.com/matijalakner/dtmmx
 cd dtmmx
 python3 -m venv .venv
 source .venv/bin/activate
