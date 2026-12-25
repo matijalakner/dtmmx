@@ -1068,8 +1068,20 @@ fn xy_relax<'py>(
     Ok((th.into_pyarray(py), steps))
 }
 
+/// Name, type and backend of the GPU that dtmmx would use (only with the `gpu` feature).
+#[cfg(feature = "gpu")]
+#[pyfunction]
+fn gpu_info() -> PyResult<String> {
+    let gpu = dtmmx_gpu::Gpu::new()
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let i = &gpu.info;
+    Ok(format!("{} ({:?}, {:?})", i.name, i.device_type, i.backend))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "gpu")]
+    m.add_function(wrap_pyfunction!(gpu_info, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_d, m)?)?;
     m.add_function(wrap_pyfunction!(stack_rt_director, m)?)?;
