@@ -1,5 +1,8 @@
 [workspace]
-members = ["crates/dtmmx-core"]
+members = [
+    "crates/dtmmx-core",
+    "crates/dtmmx-gpu"
+]
 
 [package]
 name = "dtmmx"
@@ -12,7 +15,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dtmmx-core = { path = "crates/dtmmx-core" }
+dtmmx-gpu = { path = "crates/dtmmx-gpu", optional = true }
 num-complex = "0.4"
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["num-complex"] }
 rayon = "1.12.0"
+
+[features]
+gpu = ["dep:dtmmx-gpu"]

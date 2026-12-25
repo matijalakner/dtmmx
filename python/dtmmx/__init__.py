@@ -40,6 +40,7 @@ __all__ = [
     "stack_rt_d",
     "stack_rt_director",
     "twisted",
+    "gpu_available",
 ]
 from .pillars import XY_DEFAULTS, Anchoring, PillarArray, PillarOptics, angle_to_clock, clock_to_angle, wrap
 from .materials import (FIVE_CB, IsotropicMaterial, LCMaterial, RefractiveIndex, add_material_dir,
@@ -53,3 +54,14 @@ from .media import chiral_medium, magnetic_medium, stack_rt_general
 from . import nonlinear
 from .viewer import FieldViewer
 from .nonlinear import chi2_uniaxial, shg_image
+
+def gpu_available():
+    """True if dtmmx was built with GPU support and a GPU (or software driver) was found."""
+    from . import _core
+    if not hasattr(_core, "gpu_info"):      # wheel built without the `gpu` feature
+        return False
+    try:
+        _core.gpu_info()
+    except RuntimeError:                    # no adapter or device
+        return False
+    return True

@@ -1,0 +1,13 @@
+# crates/dtmmx-gpu/Cargo.toml
+[package]
+name = "dtmmx-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dtmmx-core = { path = "../dtmmx-core" }
+wgpu = "31"
+pollster = "1"        # blocks on wgpu's async calls
+bytemuck = { version = "1", features = ["derive"] }      # views &[[f32; 2]] as &[u8] for uploads
+num-complex = "0.4"
